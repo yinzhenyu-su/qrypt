@@ -36,6 +36,18 @@ const (
 	CodeTimeout ErrorCode = "timeout"
 	// CodeRateLimited means the caller exceeded an enforced request budget.
 	CodeRateLimited ErrorCode = "rate_limited"
+	// CodeOperationConflict means an operation id was retried with a different
+	// request fingerprint.
+	CodeOperationConflict ErrorCode = "operation_conflict"
+	// CodeOperationInProgress means the same operation id is still executing,
+	// so a second remote write must not start.
+	CodeOperationInProgress ErrorCode = "operation_in_progress"
+	// CodeOutcomeUnknown means the mutation may or may not have taken effect
+	// remotely; the caller must reconcile by operation id instead of retrying
+	// the write blindly.
+	CodeOutcomeUnknown ErrorCode = "outcome_unknown"
+	// CodeOperationNotFound means the queried operation id was never recorded.
+	CodeOperationNotFound ErrorCode = "operation_not_found"
 )
 
 // ErrorBody is the payload of a failed response. Message is human-readable and

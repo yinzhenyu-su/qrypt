@@ -3,7 +3,6 @@
 package control
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/yinzhenyu/qrypt/pkg/drive"
 )
 
 // This file is the crash-recovery harness for write operations (P0 task 0.2).
@@ -26,10 +27,9 @@ import (
 // so the parent can assert that the retry replayed the recorded result instead
 // of executing the mutation a second time.
 //
-// The tests are opt-in while the durable operation ledger does not exist yet
-// (P0 task 0.3): with QRYPT_TEST_CRASH_HARNESS=1 the after-effect cases are
-// expected to fail, and that failure is the reproducible defect this harness
-// guards. Remove the gate when 0.3 lands, so CI runs the matrix by default.
+// The matrix runs by default now that durable operation records exist (P0
+// task 0.3): every crash point must either replay the recorded result or
+// surface a reconciliation-required outcome, never repeat the write.
 const (
 	crashHarnessEnv = "QRYPT_TEST_CRASH_HARNESS"
 	crashHelperEnv  = "QRYPT_TEST_MUTATION_HELPER"
@@ -38,6 +38,8 @@ const (
 	crashLogEnv     = "QRYPT_TEST_MUTATION_EFFECTS"
 	crashSocketEnv  = "QRYPT_TEST_MUTATION_SOCKET"
 	crashReadyEnv   = "QRYPT_TEST_MUTATION_READY"
+	crashStoreEnv   = "QRYPT_TEST_MUTATION_STORE"
+	crashAtEnv      = "QRYPT_TEST_CRASH_AT"
 )
 
 // TestMutationCrashHelper is the child-process entry point; it is skipped in
@@ -57,15 +59,28 @@ func TestMutationCrashHelper(t *testing.T) {
 		point:   os.Getenv(crashPointEnv),
 		op:      os.Getenv(crashOpEnv),
 	}
+	if err := fs.loadEffects(); err != nil {
+		t.Fatalf("load effects: %v", err)
+	}
 	server, err := NewCommandServer(os.Getenv(crashSocketEnv), stubController{})
 	if err != nil {
 		t.Fatalf("new command server: %v", err)
 	}
 	server.SetFSService(fs)
+	if dir := os.Getenv(crashStoreEnv); dir != "" {
+		store, err := OpenOperationStore(dir)
+		if err != nil {
+			t.Fatalf("open operation store: %v", err)
+		}
+		server.SetOperationStore(store)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := server.Start(ctx); err != nil {
 		t.Fatalf("start command server: %v", err)
+	}
+	if err := server.RecoverOperations(ctx); err != nil {
+		t.Fatalf("recover operations: %v", err)
 	}
 	if err := os.WriteFile(os.Getenv(crashReadyEnv), []byte("ready"), 0o600); err != nil {
 		t.Fatalf("write ready file: %v", err)
@@ -88,9 +103,63 @@ type crashFS struct {
 	effects *os.File
 	point   string
 	op      string
+	applied map[string]bool
+}
+
+// loadEffects reconstructs which operations reached the fake backend before a
+// previous child died, so recovery classification observes the same state a
+// real backend would expose.
+func (c *crashFS) loadEffects() error {
+	c.applied = make(map[string]bool)
+	data, err := os.ReadFile(c.effects.Name())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line != "" {
+			c.applied[line] = true
+		}
+	}
+	return nil
+}
+
+func (c *crashFS) Stat(ctx context.Context, path string) (FSEntry, error) {
+	switch path {
+	case "/local/crash-dir":
+		if !c.applied["mkdir"] {
+			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+		}
+	case "/local/crash-file":
+		if c.applied["remove"] {
+			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+		}
+		if c.applied["truncate"] {
+			return FSEntry{Name: "file", Path: path, Size: 0}, nil
+		}
+	case "/local/crash-src":
+		if c.applied["rename"] {
+			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+		}
+	case "/local/crash-dst":
+		if !c.applied["rename"] {
+			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+		}
+	case "/local/crash-put":
+		if !c.applied["flush"] {
+			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+		}
+	}
+	return c.fsStub.Stat(ctx, path)
 }
 
 func (c *crashFS) record(op string) {
+	if c.applied == nil {
+		c.applied = make(map[string]bool)
+	}
+	c.applied[op] = true
 	if c.op != op {
 		return
 	}
@@ -157,13 +226,6 @@ func (c *crashFS) Flush(ctx context.Context, path string) error {
 	return err
 }
 
-func requireCrashHarness(t *testing.T) {
-	t.Helper()
-	if os.Getenv(crashHarnessEnv) != "1" {
-		t.Skip("crash-recovery matrix is opt-in until the durable operation ledger lands (P0 0.3); set QRYPT_TEST_CRASH_HARNESS=1 and expect the after-effect cases to fail")
-	}
-}
-
 // mutationCase names one write operation and how to issue it.
 type mutationCase struct {
 	name string
@@ -203,13 +265,14 @@ func crashMutationCases() []mutationCase {
 
 // crashHarness runs one child at a time against a short state directory.
 type crashHarness struct {
-	t      *testing.T
-	dir    string
-	name   string
-	socket string
-	log    string
-	cmd    *exec.Cmd
-	stop   sync.Once
+	t        *testing.T
+	dir      string
+	name     string
+	socket   string
+	log      string
+	storeDir string
+	cmd      *exec.Cmd
+	stop     sync.Once
 }
 
 func newCrashHarness(t *testing.T, name string) *crashHarness {
@@ -221,10 +284,21 @@ func newCrashHarness(t *testing.T, name string) *crashHarness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return &crashHarness{t: t, dir: dir, name: name, socket: filepath.Join(dir, name+".sock"), log: filepath.Join(dir, "effects.log")}
+	return &crashHarness{
+		t:        t,
+		dir:      dir,
+		name:     name,
+		socket:   filepath.Join(dir, name+".sock"),
+		log:      filepath.Join(dir, "effects.log"),
+		storeDir: filepath.Join(dir, "operations"),
+	}
 }
 
 func (h *crashHarness) start(point, op string) *Client {
+	return h.startWithCrashAt(point, op, "")
+}
+
+func (h *crashHarness) startWithCrashAt(point, op, crashAt string) *Client {
 	h.t.Helper()
 	ready := filepath.Join(h.dir, h.name+".ready")
 	_ = os.Remove(ready)
@@ -236,10 +310,24 @@ func (h *crashHarness) start(point, op string) *Client {
 		crashLogEnv+"="+h.log,
 		crashPointEnv+"="+point,
 		crashOpEnv+"="+op,
+		crashStoreEnv+"="+h.storeDir,
+		// The child is the only place crash injection may fire.
+		crashHarnessEnv+"=1",
 	)
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
+	if crashAt != "" {
+		cmd.Env = append(cmd.Env, crashAtEnv+"="+crashAt)
+	}
+	// Hand the child a real file instead of a bytes.Buffer: os/exec then
+	// passes the descriptor straight through and spawns no pipe-copy
+	// goroutines that could outlive a killed child and trip goleak.
+	outputPath := filepath.Join(h.dir, h.name+"-helper.out")
+	output, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		h.t.Fatalf("open helper output: %v", err)
+	}
+	h.t.Cleanup(func() { _ = output.Close() })
+	cmd.Stdout = output
+	cmd.Stderr = output
 	if err := cmd.Start(); err != nil {
 		h.t.Fatalf("start helper: %v", err)
 	}
@@ -247,7 +335,9 @@ func (h *crashHarness) start(point, op string) *Client {
 	h.t.Cleanup(func() {
 		h.stop.Do(func() {
 			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
+			// Wait (not Process.Wait) drains the stdout/stderr copy
+			// goroutines, so goleak sees a clean test process.
+			_ = cmd.Wait()
 		})
 	})
 	deadline := time.Now().Add(10 * time.Second)
@@ -256,7 +346,8 @@ func (h *crashHarness) start(point, op string) *Client {
 			break
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("helper did not become ready: %s", output.String())
+			logged, _ := os.ReadFile(outputPath)
+			h.t.Fatalf("helper did not become ready: %s", logged)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -302,7 +393,6 @@ func (h *crashHarness) effectCount(op string) int {
 // TestMutationRetryAfterCrashReplays is the crash-point matrix: retry the same
 // operation ID after a SIGKILL and assert the remote effect happened once.
 func TestMutationRetryAfterCrashReplays(t *testing.T) {
-	requireCrashHarness(t)
 	for _, tc := range crashMutationCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newCrashHarness(t, tc.name)
@@ -314,34 +404,97 @@ func TestMutationRetryAfterCrashReplays(t *testing.T) {
 			h.waitKilled()
 
 			retry := h.start("", tc.op)
-			if err := tc.call(ctx, retry); err != nil {
+			err := tc.call(ctx, retry)
+			if tc.op == "flush" {
+				// flush publishes pending bytes; there is no provable
+				// postcondition, so a restart must surface the unknown outcome
+				// instead of guessing or replaying blindly.
+				if err == nil || !strings.Contains(err.Error(), "outcome_unknown") {
+					t.Fatalf("retry error = %v, want outcome_unknown", err)
+				}
+			} else if err != nil {
 				t.Fatalf("retry with the same operation ID failed: %v", err)
 			}
 			if got := h.effectCount(tc.op); got != 1 {
-				t.Fatalf("remote effects after retry = %d, want 1 (the retry must replay the recorded result instead of writing again)", got)
+				t.Fatalf("remote effects after retry = %d, want 1 (the retry must not repeat the write)", got)
 			}
 		})
 	}
 }
 
 // TestMutationRetryBeforeCrashIsSafe covers the other side of the matrix: a
-// crash before the remote effect leaves no object, so the retry must apply it
-// exactly once.
+// crash before the remote effect leaves no object, and because absence after
+// the started marker cannot be proven, the restart surfaces the operation as
+// visible reconciliation_required rather than silently repeating it.
 func TestMutationRetryBeforeCrashIsSafe(t *testing.T) {
-	requireCrashHarness(t)
 	h := newCrashHarness(t, "mkdir-before")
 	client := h.start("before", "mkdir")
 	ctx := WithOperationID(context.Background(), "operation-before")
-	if _, err := client.FSMkdir(ctx, "/local/crash-before"); err == nil {
+	if _, err := client.FSMkdir(ctx, "/local/crash-dir"); err == nil {
 		t.Fatal("mkdir unexpectedly succeeded across a crash")
 	}
 	h.waitKilled()
 
 	retry := h.start("", "mkdir")
-	if _, err := retry.FSMkdir(ctx, "/local/crash-before"); err != nil {
-		t.Fatalf("retry after a pre-effect crash failed: %v", err)
+	_, err := retry.FSMkdir(ctx, "/local/crash-dir")
+	if err == nil || !strings.Contains(err.Error(), "outcome_unknown") {
+		t.Fatalf("retry error = %v, want outcome_unknown", err)
 	}
-	if got := h.effectCount("mkdir"); got != 1 {
-		t.Fatalf("remote effects after retry = %d, want 1", got)
+	if got := h.effectCount("mkdir"); got != 0 {
+		t.Fatalf("remote effects after retry = %d, want 0", got)
+	}
+}
+
+// TestMutationCrashPointMatrix covers crashes at the durable-record boundaries:
+// before the remote call (intent), after the started marker, after the remote
+// effect, and after the result is recorded. A restart must classify the record
+// without re-executing the write.
+func TestMutationCrashPointMatrix(t *testing.T) {
+	cases := []struct {
+		name       string
+		crashAt    string
+		wantErr    bool
+		wantState  string
+		wantEffect int
+	}{
+		{name: "intent-written", crashAt: "intent_written", wantState: OperationStateCompleted, wantEffect: 1},
+		{name: "started-written", crashAt: "started_written", wantErr: true, wantState: OperationStateReconciliationRequired},
+		{name: "remote-returned", crashAt: "remote_returned", wantState: OperationStateCompleted, wantEffect: 1},
+		{name: "result-written", crashAt: "result_written", wantState: OperationStateCompleted, wantEffect: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCrashHarness(t, tc.name)
+			client := h.startWithCrashAt("", "mkdir", tc.crashAt)
+			ctx := WithOperationID(context.Background(), "operation-"+tc.name)
+			if _, err := client.FSMkdir(ctx, "/local/crash-dir"); err == nil {
+				t.Fatal("mkdir unexpectedly succeeded across the crash point")
+			}
+			h.waitKilled()
+
+			retry := h.start("", "mkdir")
+			_, err := retry.FSMkdir(ctx, "/local/crash-dir")
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "outcome_unknown") {
+					t.Fatalf("retry error = %v, want outcome_unknown", err)
+				}
+			} else if err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			if got := h.effectCount("mkdir"); got != tc.wantEffect {
+				t.Fatalf("remote effects = %d, want %d", got, tc.wantEffect)
+			}
+			store, err := OpenOperationStore(h.storeDir)
+			if err != nil {
+				t.Fatalf("open store: %v", err)
+			}
+			rec, err := store.Load("operation-" + tc.name)
+			if err != nil || rec == nil {
+				t.Fatalf("load record: rec=%v err=%v", rec, err)
+			}
+			if rec.State != tc.wantState {
+				t.Fatalf("record state = %q, want %q", rec.State, tc.wantState)
+			}
+		})
 	}
 }

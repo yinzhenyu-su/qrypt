@@ -51,25 +51,28 @@ type RuntimeService interface {
 }
 
 type CommandServer struct {
-	network     string
-	address     string
-	service     CommandService
-	runtime     RuntimeService
-	mounts      MountService
-	fs          FSService
-	operations  *operationMemo
-	offline     OfflineService
-	share       shareapi.Service
-	journal     TaskJournal
-	mountHealth MountHealthSource
-	catalog     MountCatalog
-	server      *http.Server
-	listener    net.Listener
-	stop        context.CancelFunc
-	cancelBase  context.CancelFunc
-	closeOnce   sync.Once
-	closeDone   chan struct{}
-	closeErr    error
+	network      string
+	address      string
+	service      CommandService
+	runtime      RuntimeService
+	mounts       MountService
+	fs           FSService
+	operations   *operationMemo
+	opStore      *OperationStore
+	opInflightMu sync.Mutex
+	opInflight   map[string]struct{}
+	offline      OfflineService
+	share        shareapi.Service
+	journal      TaskJournal
+	mountHealth  MountHealthSource
+	catalog      MountCatalog
+	server       *http.Server
+	listener     net.Listener
+	stop         context.CancelFunc
+	cancelBase   context.CancelFunc
+	closeOnce    sync.Once
+	closeDone    chan struct{}
+	closeErr     error
 }
 
 func NewCommandServer(endpoint string, service CommandService) (*CommandServer, error) {
@@ -119,6 +122,8 @@ func (s *CommandServer) Start(ctx context.Context) error {
 	mux.HandleFunc("/v1/control/mounts", s.handleMounts)
 	mux.HandleFunc("/v1/control/mounts/", s.handleMountByID)
 	mux.HandleFunc("/v1/fs/", s.handleFS)
+	mux.HandleFunc("/v1/operations", s.handleOperationsList)
+	mux.HandleFunc("/v1/operations/", s.handleOperationGet)
 	mux.HandleFunc("/v1/control/tasks/cancel", s.handleCancelTask)
 	mux.HandleFunc("/v1/control/tasks/retry", s.handleRetryTask)
 	mux.HandleFunc("/v1/control/offline/tasks", s.handleOfflineTasks)
