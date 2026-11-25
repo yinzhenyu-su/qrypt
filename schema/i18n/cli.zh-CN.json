@@ -1022,5 +1022,19 @@
   "out.sync.summary": "新增: %d，更新: %d，删除: %d，跳过: %d，冲突: %d，失败: %d",
   "out.sync.synced": "已同步 %s -> %s",
   "out.sync.would": "将同步 %s -> %s",
-  "warn.cli.deprecated": "%s 已弃用，将在下一个 minor 版本移除；请改用 %s"
+  "warn.cli.deprecated": "%s 已弃用，将在下一个 minor 版本移除；请改用 %s",
+  "cmd.core.ops.short": "查看持久化的写操作记录",
+  "cmd.core.ops.long": "查看常驻 Core 为写操作保留的持久化记录。记录使重试幂等，并能区分需要人工对账的中断写入与可以安全重试的写入。",
+  "cmd.core.ops.example": "  qrypt core ops list\n  qrypt core ops list --state pending\n  qrypt core ops show <operation-id>",
+  "cmd.core.ops.list.short": "列出持久化的写操作",
+  "cmd.core.ops.list.long": "列出持久化的写操作记录。--state pending 只列出仍需恢复或对账的记录；默认列出所有保留记录。",
+  "cmd.core.ops.list.example": "  qrypt core ops list\n  qrypt core ops list --state pending --json",
+  "cmd.core.ops.show.short": "查看单条持久化写操作",
+  "cmd.core.ops.show.long": "查看单条持久化写操作记录，包括状态、意图和已记录的结果。",
+  "cmd.core.ops.show.example": "  qrypt core ops show 7f5c12d4e3a9b0c1\n  qrypt core ops show 7f5c12d4e3a9b0c1 --json",
+  "flag.core.ops.config.usage": "qrypt 配置文件路径",
+  "flag.core.ops.list.json.usage": "输出机器可读的 JSON",
+  "flag.core.ops.list.limit.usage": "最多输出的记录数",
+  "flag.core.ops.list.state.usage": "按状态过滤（intent、started、completed、absent、reconciliation_required、pending）",
+  "flag.core.ops.show.json.usage": "输出机器可读的 JSON"
 }

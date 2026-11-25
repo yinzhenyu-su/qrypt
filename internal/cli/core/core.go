@@ -57,6 +57,7 @@ caches, upload workers and journal that mounts and one-shot fs commands use.`,
 	cmd.AddCommand(newStatusCommand(rt))
 	cmd.AddCommand(newEndpointCommand(rt))
 	cmd.AddCommand(newStopCommand(rt))
+	cmd.AddCommand(newOpsCommand(rt))
 	return cmd
 }
 
@@ -409,13 +410,15 @@ Falls back to the ownership lock when no control endpoint answers.`,
 }
 
 type statusReport struct {
-	State    string                 `json:"state"`
-	Endpoint string                 `json:"endpoint,omitempty"`
-	Network  string                 `json:"network,omitempty"`
-	RunDir   string                 `json:"run_dir,omitempty"`
-	Status   *control.RuntimeStatus `json:"status,omitempty"`
-	Owner    *ownerlock.Meta        `json:"owner,omitempty"`
-	Detail   string                 `json:"detail,omitempty"`
+	State               string                 `json:"state"`
+	Endpoint            string                 `json:"endpoint,omitempty"`
+	Network             string                 `json:"network,omitempty"`
+	RunDir              string                 `json:"run_dir,omitempty"`
+	OperationsPending   int                    `json:"operations_pending"`
+	PendingOperationIDs []string               `json:"pending_operation_ids,omitempty"`
+	Status              *control.RuntimeStatus `json:"status,omitempty"`
+	Owner               *ownerlock.Meta        `json:"owner,omitempty"`
+	Detail              string                 `json:"detail,omitempty"`
 }
 
 func runStatus(rt cliruntime.Runtime, cmd *cobra.Command, flags statusFlags) error {
@@ -432,6 +435,15 @@ func runStatus(rt cliruntime.Runtime, cmd *cobra.Command, flags statusFlags) err
 	if status, err := fetchStatus(cmd.Context(), endpoint); err == nil {
 		report.State = "running"
 		report.Status = &status
+		if client, err := control.NewClient(endpoint); err == nil {
+			defer client.CloseIdleConnections()
+			if pending, err := client.OperationsList(cmd.Context(), "pending", 5); err == nil {
+				report.OperationsPending = pending.Pending
+				for _, view := range pending.Operations {
+					report.PendingOperationIDs = append(report.PendingOperationIDs, view.OperationID)
+				}
+			}
+		}
 	} else {
 		layout := corepkg.NewStorageLayout(state.Cfg, corepkg.RuntimeLayout{})
 		if held, meta := ownerlock.Peek(layout.RootDir); held {
@@ -455,6 +467,10 @@ func runStatus(rt cliruntime.Runtime, cmd *cobra.Command, flags statusFlags) err
 	}
 	if report.RunDir != "" {
 		fmt.Fprintf(out, "run_dir: %s\n", report.RunDir)
+	}
+	fmt.Fprintf(out, "operations_pending: %d\n", report.OperationsPending)
+	if len(report.PendingOperationIDs) > 0 {
+		fmt.Fprintf(out, "pending_operation_ids: %s\n", strings.Join(report.PendingOperationIDs, ", "))
 	}
 	if report.Status != nil {
 		printStatus(out, *report.Status)

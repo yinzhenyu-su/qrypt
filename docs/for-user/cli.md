@@ -168,6 +168,8 @@ qrypt mount --isolated --name quark-encrypt --isolated-log-level debug
 ```sh
 qrypt core serve [--detach | --foreground] [--keep] [--idle-timeout 20m] [--log FILE]
 qrypt core status [--json]
+qrypt core ops list [--state STATE] [--limit N] [--json]
+qrypt core ops show ID [--json]
 qrypt core stop [--drain] [--force]
 ```
 
@@ -180,6 +182,7 @@ qrypt core stop [--drain] [--force]
 - 启动时会记录配置指纹。用不同配置再次启动会被拒绝，需要先停止再用当前配置重启；`core status` 在 Core 未运行时显示 `stopped`，锁仍被持有但控制端点不可达时显示 `unreachable` 并给出持锁进程。
 - 客户端连接 Core 时会校验 control 协议版本、qrypt 版本与配置指纹。升级二进制或修改配置后，旧的 Core 不会继续服务新客户端：先 `qrypt core stop`（或重启 Core）再重试。
 - 在 Core 运行期间，其他会打开同一工作目录的进程（再次 `core serve`、隔离挂载等）会被拒绝并提示已有运行时持有该状态；先 `qrypt core stop`。`qrypt mount` 与 `qrypt unmount` 经 Core 的控制端点工作，可以与 `qrypt core serve` 同时使用。
+- 写操作在 `<work_dir>/operations/` 下保留文件型记录（每条 `ID.json`，原子写入）。`core ops list/show` 只读查看这些记录：`--state pending` 只列仍需恢复或对账的项，`core status` 的 `operations_pending` 与 `pending_operation_ids` 给出计数与有界 ID 列表。中断后重试同一 operation ID 会回放已记录结果；无法判断是否生效的写入返回 `outcome_unknown` 并保持待对账，不会盲目重写。旧版本 qrypt 不识别该目录、会直接忽略其中的文件，因此升级或临时降级不会破坏已完成的数据。
 - 目录列表缓存（`[list_cache]`）默认把每个目录的远端列表持久化到 `<work_dir>/cache/lists/`，30 秒内重复 `fs list` 不再访问网盘；用 `fs list --refresh` 立即回源，`storage.list_cache_dir` 可改目录位置，`list_cache.max_size` 限制每个 mount 的占用。
 - 所有 `qrypt fs` 命令都经常驻 Core 的数据面执行：Core 未运行时先按需启动，因此它们与 `qrypt mount` 可以同时使用。`fs cat` 以流式响应读取，大文件不会在 CLI 或 Core 进程中整体缓冲；`fs put`/`fs rm` 的 `--wait-timeout` 等的是目标路径自己的上传/删除任务，不会因为同一 Core 里其他路径仍在传输而超时。`fs copy` 由 Core 调用驱动的直接复制接口完成，完成后会立即失效源/目标目录的列表缓存并通知 FUSE 会话，重复执行 `fs list` 立即可见；`fs copy --dry-run` 与 `fs list --remote-names` 同样经数据面完成。`fs sync` 也经 Core 执行：每个文件操作走数据面，等待所有上传完成时调用 Core 的整机落定接口（`/v1/fs/idle`）。CLI 不再保留进程内文件系统路径，也没有环境变量可以绕过 Core。
 ## HTTP 网关
@@ -195,7 +198,7 @@ qrypt http serve [--listen 127.0.0.1:8800] [--token TOKEN] [--allow-origin ORIGI
 - 浏览器跨域访问需要把页面来源加进 `--allow-origin`；未指定时只接受本机来源。反向代理场景用 `--allow-host` 追加允许的 `Host` 头。
 - 只读端点：`GET /v1/health`、`GET /v1/session`、`GET /v1/mounts`、`GET /v1/tasks`、`GET /v1/events`（SSE）、`GET|HEAD /v1/fs/read`、`GET|HEAD /v1/fs/download`、`GET|POST /v1/fs/list`、`GET|POST /v1/fs/stat`。
 - 写入端点（v2）：`POST /v1/fs/upload?path=PATH[&offset=N][&wait=1]` 接收原始字节流并按 offset 续传，默认单请求上限 64 MiB，结束后 Flush 并返回 `path/offset/pending/task`；`GET /v1/fs/upload/status?path=PATH` 返回已写入大小与是否仍有 pending 上传；`POST /v1/fs/mkdir`、`/v1/fs/remove`、`/v1/fs/rename`、`/v1/fs/copy`、`/v1/fs/truncate` 使用 JSON 请求体。`create/write/flush` 等低层端点仍返回 405，写入统一走 upload。
-- 幂等与 CSRF：写请求可带 `X-Qrypt-Operation-Id`，相同 id 的重试会重放首次结果而不重复执行。携带 Cookie 的写请求必须同时发送 `X-Qrypt-CSRF-Token`（值为 bearer token），否则返回 403；纯脚本客户端只用 Authorization 即可。
+- 幂等与 CSRF：写请求可带 `X-Qrypt-Operation-Id`，相同 id 的重试会重放首次结果而不重复执行；结果不确定时返回 `outcome_unknown`，同 id 重试返回 `operation_in_progress` 或 `outcome_unknown` 而不是成功。携带 Cookie 的写请求必须同时发送 `X-Qrypt-CSRF-Token`（值为 bearer token），否则返回 403；纯脚本客户端只用 Authorization 即可。
 - 大文件读取支持 `Range`、`If-Range`、`If-None-Match`/`ETag` 与 `HEAD`，下载走 `/v1/fs/download` 并返回附件名。
 
 ```sh

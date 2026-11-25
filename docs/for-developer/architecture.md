@@ -186,10 +186,13 @@ or environment switch left. `fs list --remote-names` and `fs copy --dry-run`
 also run through the data plane (the resolve endpoint returns remote names and
 dry-run only needs reads).
 
-Journal maintenance (`fs journal replay/prune`) edits the upload journal files
-directly, while a resident Core keeps the journal in memory and rewrites it on
-flush. Those subcommands therefore probe the control endpoint and refuse to run
-while a Core owns the journal, asking the user to stop it first.
+Journal maintenance commands (`fs journal replay/prune`) were removed: a
+resident Core owns the upload journal in memory and rewrites it on flush, so
+the CLI only inspects it (`fs journal`). Durable write-operation records live in
+`<work_dir>/operations/<operation-id>.json`, written atomically (temp file,
+fsync, rename, directory fsync) by the Core before and after each remote write.
+Old binaries ignore that directory, so the records do not change the on-disk
+format they read.
 
 ### HTTP Gateway
 
