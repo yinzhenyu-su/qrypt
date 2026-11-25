@@ -2,43 +2,40 @@
 
 ## Why
 
-VFS 当前以路径和整条 pending 记录协调写入、改名、删除、重试及直传，缺少统一的内容所有权和持久事务：已复现日志压缩漏记录、旧操作清除新内容、目录迁移上传到错误层级，以及替换失败丢失新旧远端对象。需要把本地期望、已知远端事实与未完成操作分开，修复整条用户文件操作到网盘发布链路，而不是继续在调用方追加补偿分支。
+VFS 写操作已经统一经单 owner Core 的数据面执行，但幂等性目前只由 `pkg/control` 的进程内 `operationMemo`（10 分钟 TTL、最多 1024 条）提供：Core 崩溃或重启后记录全部丢失，同一写请求重试可能再次执行（重复 `mkdir`、重复删除、覆盖/改名两次），超时与断连的结果也无法判定，handler 在结果未知时仍可能返回成功或普通失败。
+
+完整方案（用每挂载嵌入式事务账本替换 `pending.jsonl`、持久化对象身份/位置修订/上传代/内容检查点）确实能覆盖已复现的 journal 缺陷，但它要求引入存储引擎、改变磁盘布局并对旧版本不兼容，成本与本阶段要拿到的收益（写入口可安全重试、未知结果显式可见）不匹配。因此本 change 收敛为：
+
+- 先交付与存储引擎无关的**持久 operation 记录**，让写入口具备跨重启幂等与可分类恢复；
+- 不改 `pkg/vfs/upload` 的 journal、不改变现有磁盘格式、不引入新依赖、不做 BREAKING 迁移；
+- 事务账本与对象身份模型推迟到后续独立 change，在证明 P0 收益后重新评估存储引擎与迁移策略。
 
 ## What Changes
 
-- 引入每挂载的嵌入式事务账本（存储引擎由 Gate 0 选定），事务性记录相关对象身份、父关系及位置修订、上传代、内容引用和远端操作；不持久化完整远端目录树，不迁移通用 task journal 或读缓存。
-- 以领域转换代替任意 `SaveUpload` 和按路径清理；重试、取消、删除及上传完成只能修改自己拥有的对象/上传代，过期操作仍须记录实际远端结果。
-- 用可恢复的操作预约协调源、目标和子树；单实例内部保证一致，外部修改尽力检测，不承诺跨客户端协调或所有网盘上的原子替换。
-- **单 owner Core 前提**：所有写操作必须经同一 Core 执行（ownerlock 单写者），客户端不再各自持有可写 VFS；操作的开始与结果只在 Core 内判定与收口。账本为每次写操作分配 operation ID，客户端重试同一 ID MUST 复用已记录结果而不是再次写远端；结果无法判定时不得自动重试破坏性步骤。
-- 统一直传、暂存上传和 fallback 的远端发布协议，保留直传不落本地 staging 的行为；破坏性切换前保存候选身份，超时进入对账，失败不删除唯一可恢复副本。
-- 区分普通写入、持久检查点与可上传的冻结提交；检查点不触发上传。快照分别给出活跃会话可继续写入的偏移和重开后可靠恢复的偏移，避免客户端回退或高报。
-- 内容以“代文件不可变”建模：Flush 在 `fsync` 与哈希后把可变工作文件原子改名为只读代文件，冻结后再写复制新工作文件，从结构上消除冻结复用与旧哈希秒传。
-- 明确目录删除语义：含可见或本地待传子项的目录默认拒绝删除；只有调用方显式删除后代后才允许删除目录，删除与在途子项发布通过子树预约协调，不允许删除后重新发布到已消失的父目录。
-- View、上传调度和传输进度从已提交事实派生；保留现有 Task 生命周期、终态权威和调用方暂停语义，不让后台远端观测重写它们。对账和缺源通过追加式 phase 与稳定错误码表达，不破坏旧客户端。
-- 一并修复链路上的局部契约错误：解析失败不得当作不存在、无扩展名普通文件不得转为目录、加密包装不得向原始后端传明文名称。
-- **BREAKING（磁盘格式，不是公开 API）**：在排他所有权下把旧 `pending.jsonl` 与旧暂存导入新账本，并把旧文件移到旧二进制不会解析或清扫的 `legacy/` 备份位置。新布局使用独立的 `localstate/` 内容目录，避免误跑旧版本时其孤儿清扫删除新数据；新存储接受写入后禁止自动回退旧 journal。旧版本不受支持，降级须有独立恢复方案；升级不能恢复旧版已经丢失的记录。
-- 在 6 个切片内增加 P0 最小可验证切片：先交付故障注入 harness 与单对象 durable operation（intent→remote→result），再扩展聚合操作与对账入口；本阶段协议只增加 durability 所需子集（写操作强制 operation ID、operation 查询、`outcome_unknown` 错误码），分页/批量/流式等数据面协议不并入本 change。
-- 交付按 design.md 的 6 个切片 + Gate 0 推进，切片边界即评审/合并边界；21 项审查回归矩阵内置于 design.md，不依赖外部报告。
-- 存储引擎采用前必须通过 Gate 0：桌面、现有无 CGO 构建、Android/iOS 绑定、事务/所有权、启动能力探测、体积与性能预算的实证；不通过时停止这一实现路线并更新规划，不暗中退回双后端。
+- 在 Core state 目录新增 `operations/`：每次写尝试一个 JSON 记录，按 `intent → remote → result` 三段推进；写入使用同目录临时文件 + fsync + rename + 目录 fsync，结果记录不可变。该目录是新增的，不替换 `pending.jsonl`/`staging/`，旧版本不读取它。
+- 写 RPC 使用稳定 operation ID（沿用 `X-Qrypt-Operation-Id`）：同 ID 且同请求指纹只回放已记录结果、不重复写远端；同 ID 不同指纹返回冲突；同 ID 在途时拒绝并发第二次远端写；ID 不复用于不同意图。缺失 ID 时由入口生成并在响应中显式返回。
+- 结果分类：远端返回后持久化 result；超时/断连等无法判定时返回稳定错误码 `outcome_unknown` 并附 operation ID，不报成功、不自动重试破坏性步骤。Core 重启扫描未完成记录，按可验证的后置条件分类 `applied` / `absent` / `unknown`：`applied` 回放记录、不重写；`absent` 允许同 ID 重试；`unknown` 标 `reconciliation_required` 并保持可见，只能由显式维护动作处理。
+- 可观测与查询：按 ID 查询 operation（`GET /v1/operations/{id}` 或等价只读入口）、`core ops list/show`、`core status` 暴露待对账计数与 ID。
+- 明确不做：事务账本、对象身份/位置修订/上传代/内容检查点模型，替换 `pkg/vfs/upload` journal，sqlite 或任何存储引擎，BREAKING 磁盘格式与迁移，自动对账/自动重放。这些在后续 change 中单独提案。
+- 撤回此前方向：删除 Gate 0 sqlite spike（`scripts/dev/storage-spike/`、`.github/workflows/storage-spike.yaml`、`evidence/gate0-storage-spike.md`）与相关任务；ADR-0003 的存储决定改为“本阶段文件型 operation 记录，存储引擎选型推迟”；不保留 ADR-0004/localstate 生产包。
+- 协议只增加 durability 所需子集：写操作强制/回显 operation ID、operation 查询、`outcome_unknown` 及冲突/在途错误码；分页、批量、流式与整库对账不并入本 change。
 
 ## Capabilities
 
 ### New Capabilities
 
-- `vfs-local-state`: 本地修改的事务持久化、身份与内容所有权、删除/重建、恢复、排他存储访问及旧格式迁移。
+- `durable-write-operations`: 写操作的持久身份、幂等回放、unknown 结果分类与对账可见性。
 
 ### Modified Capabilities
 
-- `upload-pipeline`: 明确 Write/检查点/提交的持久性，统一发布与失败对账，防止过期代覆盖并确保现有入口正确。
-- `rename-pipeline`: 协调源/目标/子树并发，正确处理后代定位和远端部分成功，保留加密包装的调用方与后端词汇契约。
-- `task-api`: 区分活跃会话可继续写入的偏移与重开后可靠恢复的偏移，明确持久确认语义；保留任务状态与公开入口兼容。
-- `mobile-upload-task-observer`: 快照提供可信恢复位置及可识别的对账/等待源信息，仍尊重终态和调用方暂停。
+（无。写入口签名与现有 Task/公开错误码保持兼容，不修改 `task-api` 等既有 capability。）
 
 ## Impact
 
-- 主要涉及 `pkg/vfs/staging.go`、`source_upload.go`、`mutation*.go`、`upload*.go`，以及 `pkg/vfs/{upload,mutation,delete,view,listing}` 的状态与执行协作；存储实现留在 VFS 本地状态模块内部，不向驱动、Task 或 mobile 泄露 SQL 或具体引擎类型。
-- `pkg/core/upload_stream_task.go` 及其恢复、直传路径通过现有 Core/VFS seam 关联内容与操作身份；`pkg/task` 保持通用生命周期和 journal 所有权。
-- `pkg/mount/adapter_fuse_file.go`、`pkg/crypt/drive_wrapper.go` 做必要 Adapter 契约修复；现有 driver capability、JSON 入口、任务类型和主要字段保持兼容。macOS Finder 的无扩展名目录创建必须用类型/平台证据适配，不能仅删除启发式而引入回归。
-- `pkg/vfs/localstate` 作为各 VFS 域共享的基础状态层，而非平级业务域；需要同步更新包边界、`check-arch.sh`、`CONTEXT.md` 词汇表和 ADR，明确 upload/mutation/delete/view 对它的单向依赖。
-- 更新离线 journal 维护入口、调试快照 `cache.journal`、`DebugSnapshotSchemaVersion`、`qrypt fs journal` 输出和用户恢复说明；维护命令使用同一排他所有权与状态转换，不绕过账本。与在途 offline changes 仅在共享传输路径上集成，不扩展离线下载功能。
-- 新增存储引擎依赖及平台构建验收，具体实现由 Gate 0 选择（纯 Go SQLite 候选，必要时评估纯 Go KV），不引入可互换多后端。验收包含确定性并发、崩溃点重启、路径型/稳定 ID 后端、直传源失效、目录删除、迁移空间、热路径性能和旧备份保留；测试夹具不得依赖本次审查的 `/tmp` 文件或真实网盘账号。`pkg/vfs/localstate` 需要加入覆盖率门禁，不能只依赖 nightly 偶然发现。
+- `pkg/control`：`operation.go` 的进程内 memo 降级为快路径；`fs.go` 写 handler 接入记录存储，处理回放、冲突、在途与 `outcome_unknown`；新增只读查询路由。
+- `pkg/core`：启动/挂载打开时恢复扫描与分类（惰性挂载不阻塞启动）；`core status` 暴露待对账计数；数据面写契约与 Core 一起接线。
+- `pkg/fsclient`：写调用生成并复用 operation ID、透传错误码；`internal/httpapi` 转发 operation ID 与错误码。
+- `internal/cli`：`core ops list/show`、`core status` 输出、i18n 与命令文档。
+- `pkg/control/mutation_crash_test.go`：扩展现有 opt-in harness 到 intent/result 崩溃点（intent 落盘后、远端调用中、远端成功后、result 落盘前/后）。
+- 不涉及 `pkg/vfs/upload`、驱动、FUSE 布局、读缓存、`pending.jsonl`/`staging/` 磁盘格式；无新增模块依赖；旧版本可继续运行于同一 state 目录（只是不写 `operations/`）。
+- 文档：修订 `docs/adr/0003-write-operations-are-durable-and-classified.md`；实现落地后补 `docs/for-developer/architecture.md`、CLI 文档与恢复说明。
