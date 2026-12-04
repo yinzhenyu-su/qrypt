@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,9 +149,10 @@ func (c *crashFS) Stat(ctx context.Context, path string) (FSEntry, error) {
 			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
 		}
 	case "/local/crash-put":
-		if !c.applied["flush"] {
+		if !c.applied["write"] {
 			return FSEntry{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
 		}
+		return FSEntry{Name: "crash-put", Path: path, Size: int64(len("payload"))}, nil
 	}
 	return c.fsStub.Stat(ctx, path)
 }
@@ -219,6 +221,25 @@ func (c *crashFS) Truncate(ctx context.Context, path string, size int64) error {
 	return err
 }
 
+func (c *crashFS) WriteAt(ctx context.Context, path string, offset int64, data []byte) (int, error) {
+	c.before("write")
+	n, err := c.fsStub.WriteAt(ctx, path, offset, data)
+	c.after("write")
+	return n, err
+}
+
+// ReadStream mirrors recorded chunk effects so recovery classification can
+// verify an upload chunk's byte-range digest after a restart.
+func (c *crashFS) ReadStream(ctx context.Context, path string, offset, size int64, raw bool) (io.ReadCloser, error) {
+	if path == "/local/crash-put" {
+		if !c.applied["write"] {
+			return nil, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+		}
+		return io.NopCloser(strings.NewReader("payload")), nil
+	}
+	return c.fsStub.ReadStream(ctx, path, offset, size, raw)
+}
+
 func (c *crashFS) Flush(ctx context.Context, path string) error {
 	c.before("flush")
 	err := c.fsStub.Flush(ctx, path)
@@ -248,17 +269,12 @@ func crashMutationCases() []mutationCase {
 		{name: "truncate", op: "truncate", call: func(ctx context.Context, c *Client) error {
 			return c.FSTruncate(ctx, "/local/crash-file", 0)
 		}},
-		// put is the create → write → flush sequence; only the flush commits the
-		// upload, so that is where the crash point sits. Each step carries its
-		// own operation ID, exactly like the CLI does per request.
-		{name: "put", op: "flush", call: func(ctx context.Context, c *Client) error {
-			if err := c.FSCreate(WithOperationID(ctx, "operation-put-create"), "/local/crash-put"); err != nil {
-				return err
-			}
-			if _, err := c.FSWriteAt(WithOperationID(ctx, "operation-put-write"), "/local/crash-put", 0, []byte("payload")); err != nil {
-				return err
-			}
-			return c.FSFlush(ctx, "/local/crash-put")
+		// upload is one chunk request: the durable intent covers the byte
+		// range, and the crash point sits on the remote write. A restart
+		// verifies the recorded range digest instead of rewriting it.
+		{name: "upload", op: "write", call: func(ctx context.Context, c *Client) error {
+			_, err := c.FSUploadChunk(ctx, "/local/crash-put", 0, []byte("payload"))
+			return err
 		}},
 	}
 }
@@ -404,15 +420,7 @@ func TestMutationRetryAfterCrashReplays(t *testing.T) {
 			h.waitKilled()
 
 			retry := h.start("", tc.op)
-			err := tc.call(ctx, retry)
-			if tc.op == "flush" {
-				// flush publishes pending bytes; there is no provable
-				// postcondition, so a restart must surface the unknown outcome
-				// instead of guessing or replaying blindly.
-				if err == nil || !strings.Contains(err.Error(), "outcome_unknown") {
-					t.Fatalf("retry error = %v, want outcome_unknown", err)
-				}
-			} else if err != nil {
+			if err := tc.call(ctx, retry); err != nil {
 				t.Fatalf("retry with the same operation ID failed: %v", err)
 			}
 			if got := h.effectCount(tc.op); got != 1 {

@@ -25,8 +25,9 @@ type CommandService = task.Controller
 // RuntimeStatus is the identity and liveness view of the process that owns a
 // control endpoint.
 // ProtocolVersion is the control-socket compatibility version. Clients must
-// refuse to talk to a Core that speaks a different version.
-const ProtocolVersion = 1
+// refuse to talk to a Core that speaks a different version. Version 2 replaces
+// the create/write/flush write trio with the resumable upload session.
+const ProtocolVersion = 2
 
 type RuntimeStatus struct {
 	PID             int       `json:"pid"`
@@ -53,6 +54,9 @@ func (s *CommandServer) routes() *http.ServeMux {
 	mux.HandleFunc("/v1/control/tasks/", s.handleTaskByID)
 	mux.HandleFunc("/v1/control/mounts", s.handleMounts)
 	mux.HandleFunc("/v1/control/mounts/", s.handleMountByID)
+	mux.HandleFunc("/v1/fs/upload", s.handleFSUpload)
+	mux.HandleFunc("/v1/fs/upload/commit", s.handleFSUploadCommit)
+	mux.HandleFunc("/v1/fs/upload/status", s.handleFSUploadStatus)
 	mux.HandleFunc("/v1/fs/", s.handleFS)
 	mux.HandleFunc("/v1/operations", s.handleOperationsList)
 	mux.HandleFunc("/v1/operations/reconcile", s.handleOperationsReconcile)

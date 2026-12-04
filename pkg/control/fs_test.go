@@ -27,12 +27,23 @@ type fsStub struct {
 	idleTimeout time.Duration
 	statErr     error
 	statErrPath string
+
+	// upload session bookkeeping
+	sizes         map[string]int64
+	creates       int
+	writes        int
+	writeOffsets  []int64
+	flushes       int
+	pendingUpload []vfs.PendingUpload
 }
 
 func (s *fsStub) Stat(ctx context.Context, path string) (FSEntry, error) {
 	s.statPath = path
 	if s.statErr != nil && (s.statErrPath == "" || s.statErrPath == path) {
 		return FSEntry{}, s.statErr
+	}
+	if size, ok := s.sizes[path]; ok {
+		return FSEntry{Name: pathpkg.Base(path), Path: path, Size: size}, nil
 	}
 	return FSEntry{Name: "file.txt", Path: path, Size: 3}, nil
 }
@@ -54,14 +65,35 @@ func (s *fsStub) MountSpaces(ctx context.Context) ([]FSMountSpace, error) {
 }
 
 func (s *fsStub) PendingUploads(ctx context.Context) ([]vfs.PendingUpload, error) {
+	if s.pendingUpload != nil {
+		return s.pendingUpload, nil
+	}
 	return []vfs.PendingUpload{{Path: "/local/pending.txt", Size: 1}}, nil
 }
 
-func (s *fsStub) Create(ctx context.Context, path string) error { return nil }
+func (s *fsStub) Create(ctx context.Context, path string) error {
+	s.creates++
+	if s.sizes == nil {
+		s.sizes = map[string]int64{}
+	}
+	s.sizes[path] = 0
+	return nil
+}
+
 func (s *fsStub) WriteAt(ctx context.Context, path string, offset int64, data []byte) (int, error) {
+	s.writes++
+	s.writeOffsets = append(s.writeOffsets, offset)
+	if s.sizes == nil {
+		s.sizes = map[string]int64{}
+	}
+	s.sizes[path] = offset + int64(len(data))
 	return len(data), nil
 }
-func (s *fsStub) Flush(ctx context.Context, path string) error { return nil }
+
+func (s *fsStub) Flush(ctx context.Context, path string) error {
+	s.flushes++
+	return nil
+}
 func (s *fsStub) Mkdir(ctx context.Context, path string) (FSEntry, error) {
 	s.mkdirCalls++
 	return FSEntry{Name: "dir", IsDir: true, Path: path}, nil
@@ -149,8 +181,8 @@ func TestFSHandlersStatListAndMutations(t *testing.T) {
 	recorder = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/v1/fs/write?path=%2Flocal%2Ff&offset=4", strings.NewReader("hello"))
 	server.handleFS(recorder, req)
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"written": 5`) {
-		t.Fatalf("write status=%d body=%s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusGone || !strings.Contains(recorder.Body.String(), `"endpoint_retired"`) {
+		t.Fatalf("retired write status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
 

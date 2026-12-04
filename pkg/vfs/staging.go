@@ -10,6 +10,7 @@ import (
 	"github.com/yinzhenyu/qrypt/pkg/vfs/upload"
 	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
 	"github.com/yinzhenyu/qrypt/pkg/vfs/view"
+	"io"
 	"os"
 	pathpkg "path"
 	"time"
@@ -286,6 +287,51 @@ func (v *VFS) Flush(ctx context.Context, path string) (err error) {
 		logging.L.InfofEvery("vfs.flush_deferred", time.Second, "[VFS] flush deferred upload until Start op_id=%q path=%q name=%q size=%d local=%q", pending.FID, pending.Path, pending.Name, pending.Size, pending.LocalPath)
 	}
 	return nil
+}
+
+// Upload accepts a resumable byte stream in order: offset zero creates or
+// restarts the staging generation, every later offset must equal the accepted
+// size, and nothing is published until Flush. It satisfies UploadWriter so
+// CLI, syncer and gateway clients share one in-process upload shape.
+func (v *VFS) Upload(ctx context.Context, path string, offset int64, r io.Reader) (int64, error) {
+	if offset < 0 {
+		return 0, fmt.Errorf("vfs: upload offset must be non-negative")
+	}
+	path = vfstypes.CleanVirtualPath(path)
+	if offset == 0 {
+		if err := v.Create(ctx, path); err != nil {
+			return 0, err
+		}
+	} else {
+		entry, err := v.Stat(ctx, path)
+		if err != nil {
+			return 0, err
+		}
+		if entry.Size != offset {
+			return 0, fmt.Errorf("vfs: upload offset %d does not match the accepted size %d", offset, entry.Size)
+		}
+	}
+	buf := make([]byte, 256<<10)
+	accepted := offset
+	for {
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			written, err := v.WriteAt(ctx, path, buf[:n], accepted)
+			if err != nil {
+				return accepted, err
+			}
+			accepted += int64(written)
+			if written != n {
+				return accepted, io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return accepted, nil
+		}
+		if readErr != nil {
+			return accepted, readErr
+		}
+	}
 }
 
 func (v *VFS) Truncate(ctx context.Context, path string, size int64) (err error) {

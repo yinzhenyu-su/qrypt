@@ -47,7 +47,7 @@ func readMutationIntent(r *http.Request, op string) (*mutationIntent, []byte, er
 		return nil, nil, nil
 	}
 	intent := &mutationIntent{Kind: op}
-	if op == "write" {
+	if op == "write" || op == "upload" {
 		path, err := fsQueryPath(r)
 		if err != nil {
 			return nil, nil, err
@@ -77,7 +77,7 @@ func readMutationIntent(r *http.Request, op string) (*mutationIntent, []byte, er
 		return nil, nil, fmt.Errorf("request body exceeds %d bytes", mutationIntentMaxBytes)
 	}
 	switch op {
-	case "create", "flush", "mkdir":
+	case "mkdir":
 		var req fsPathRequest
 		if err := json.Unmarshal(data, &req); err != nil {
 			return nil, nil, fmt.Errorf("invalid request: %w", err)
@@ -157,7 +157,7 @@ func (m *mutationIntent) fingerprintParts(op string) []string {
 		}
 	case "truncate":
 		parts = append(parts, int64String(m.Size))
-	case "write":
+	case "upload":
 		parts = append(parts, int64String(m.Offset), strconv.FormatInt(m.Length, 10), m.ContentSHA256)
 	case "setmodtime":
 		parts = append(parts, m.ModTime.UTC().Format(time.RFC3339Nano))
@@ -177,12 +177,10 @@ func int64String(v *int64) string {
 // a restart can classify the attempt instead of guessing; without one it keeps
 // the legacy in-memory replay so standalone command servers behave as before.
 func (s *CommandServer) handleFSMutation(w http.ResponseWriter, r *http.Request, op string) {
-	id := strings.TrimSpace(r.Header.Get(OperationIDHeader))
 	if s.opStore == nil {
-		s.handleFSMutationLegacy(w, r, op, id)
+		s.handleFSMutationLegacy(w, r, op, strings.TrimSpace(r.Header.Get(OperationIDHeader)))
 		return
 	}
-
 	intent, body, err := readMutationIntent(r, op)
 	if err != nil {
 		writeBadRequest(w, err.Error())
@@ -194,6 +192,17 @@ func (s *CommandServer) handleFSMutation(w http.ResponseWriter, r *http.Request,
 		s.handleFSOperation(w, r, op)
 		return
 	}
+	s.handleDurableMutation(w, r, op, intent, body, func(recorder *bufferedResponseWriter) {
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		s.handleFSOperation(recorder, r, op)
+	})
+}
+
+// handleDurableMutation records the intent before execute runs and the result
+// after it returns. It is shared by the request-shaped mutations and the
+// upload chunk so every write entry point uses the same replay/unknown rules.
+func (s *CommandServer) handleDurableMutation(w http.ResponseWriter, r *http.Request, op string, intent *mutationIntent, body []byte, execute func(*bufferedResponseWriter)) {
+	id := strings.TrimSpace(r.Header.Get(OperationIDHeader))
 	if id == "" {
 		generated, err := newOperationID()
 		if err != nil {
@@ -235,9 +244,8 @@ func (s *CommandServer) handleFSMutation(w http.ResponseWriter, r *http.Request,
 	}
 	operationCrashPoint("started_written")
 
-	r.Body = io.NopCloser(bytes.NewReader(body))
 	recorder := newBufferedResponseWriter()
-	s.handleFSOperation(recorder, r, op)
+	execute(recorder)
 	operationCrashPoint("remote_returned")
 
 	switch {
@@ -588,7 +596,7 @@ func (s *CommandServer) classifyOperation(ctx context.Context, rec *OperationRec
 			return false, false
 		}
 		return entry.Size == *intent.Size, true
-	case "write":
+	case "write", "upload":
 		if intent.Offset == nil || intent.ContentSHA256 == "" {
 			return false, false
 		}

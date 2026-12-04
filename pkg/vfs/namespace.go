@@ -84,6 +84,14 @@ type Writer interface {
 	Truncate(ctx context.Context, path string, size int64) error
 }
 
+// UploadWriter accepts a resumable byte stream as ordered chunks at explicit
+// offsets. Upload does not publish the file; callers commit separately with
+// Flush. Offset zero creates or restarts the path; later offsets must equal the
+// accepted size.
+type UploadWriter interface {
+	Upload(ctx context.Context, path string, offset int64, r io.Reader) (accepted int64, err error)
+}
+
 // Lifecycle starts and stops a filesystem's background workers. It is
 // intentionally separate from FileSystem: constructing a filesystem
 // (New/NewNamespace) does not run anything, and read-only consumers never

@@ -48,6 +48,11 @@ const (
 	CodeOutcomeUnknown ErrorCode = "outcome_unknown"
 	// CodeOperationNotFound means the queried operation id was never recorded.
 	CodeOperationNotFound ErrorCode = "operation_not_found"
+	// CodeUploadOffsetMismatch means an upload chunk offset did not match the
+	// bytes the Core already accepted; the error data carries the accepted count.
+	CodeUploadOffsetMismatch ErrorCode = "upload_offset_mismatch"
+	// CodeEndpointRetired marks a route replaced by a newer protocol surface.
+	CodeEndpointRetired ErrorCode = "endpoint_retired"
 )
 
 // ErrorBody is the payload of a failed response. Message is human-readable and

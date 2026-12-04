@@ -3,9 +3,11 @@ package vfs
 import (
 	"context"
 	"fmt"
+	"io"
+	"time"
+
 	"github.com/yinzhenyu/qrypt/pkg/drive"
 	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
-	"time"
 )
 
 func (n *Namespace) Create(ctx context.Context, path string) error {
@@ -64,6 +66,24 @@ func (n *Namespace) Flush(ctx context.Context, path string) error {
 		return ErrReadOnly
 	}
 	return mount.Flush(ctx, rest)
+}
+
+// Upload forwards a resumable chunk stream to the resolved mount without
+// flushing, so clients resume against the same accepted size they would read
+// from the Core data plane.
+func (n *Namespace) Upload(ctx context.Context, path string, offset int64, r io.Reader) (int64, error) {
+	if isVirtualRootAppleMetadataPath(path) {
+		_, err := io.Copy(io.Discard, r)
+		return offset, err
+	}
+	mount, rest, root, err := n.resolve(ctx, path)
+	if err != nil {
+		return offset, err
+	}
+	if root || rest == "/" {
+		return offset, ErrReadOnly
+	}
+	return mount.Upload(ctx, rest, offset, r)
 }
 
 func (n *Namespace) Mkdir(ctx context.Context, path string) (drive.Entry, error) {

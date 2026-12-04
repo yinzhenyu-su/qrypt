@@ -45,16 +45,16 @@ func (c clientCore) FSPendingUploads(ctx context.Context) ([]vfs.PendingUpload, 
 	return c.client.FSPendingUploads(ctx)
 }
 
-func (c clientCore) FSCreate(ctx context.Context, requestPath string) error {
-	return c.client.FSCreate(ctx, requestPath)
+func (c clientCore) FSUploadChunk(ctx context.Context, requestPath string, offset int64, data []byte) (int64, error) {
+	return c.client.FSUploadChunk(ctx, requestPath, offset, data)
 }
 
-func (c clientCore) FSWriteAt(ctx context.Context, requestPath string, offset int64, data []byte) (int, error) {
-	return c.client.FSWriteAt(ctx, requestPath, offset, data)
+func (c clientCore) FSUploadCommit(ctx context.Context, requestPath string, wait bool) (control.FSUploadResult, error) {
+	return c.client.FSUploadCommit(ctx, requestPath, wait)
 }
 
-func (c clientCore) FSFlush(ctx context.Context, requestPath string) error {
-	return c.client.FSFlush(ctx, requestPath)
+func (c clientCore) FSUploadStatus(ctx context.Context, requestPath string) (control.FSUploadStatus, error) {
+	return c.client.FSUploadStatus(ctx, requestPath)
 }
 
 func (c clientCore) FSMkdir(ctx context.Context, requestPath string) (control.FSEntry, error) {

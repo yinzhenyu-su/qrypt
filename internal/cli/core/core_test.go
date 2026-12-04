@@ -80,3 +80,16 @@ func TestVerifyCoreStatus(t *testing.T) {
 
 	}
 }
+
+func TestVerifyCoreStatusRejectsProtocolMismatch(t *testing.T) {
+	err := verifyCoreStatus(control.RuntimeStatus{ProtocolVersion: control.ProtocolVersion - 1}, cliruntime.ConfigState{})
+	if err == nil {
+		t.Fatal("expected a protocol mismatch error")
+	}
+	message := err.Error()
+	for _, want := range []string{"protocol v1", "protocol v2", "qrypt core stop"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("mismatch error %q does not mention %q", message, want)
+		}
+	}
+}

@@ -232,6 +232,9 @@ func copyVFSFile(ctx context.Context, fs executorFS, srcPath, dstPath string) er
 		return err
 	}
 	defer reader.Close()
+	if handled, err := tryUpload(ctx, fs, reader, dstPath); handled {
+		return err
+	}
 	if err := fs.Create(ctx, dstPath); err != nil {
 		return err
 	}

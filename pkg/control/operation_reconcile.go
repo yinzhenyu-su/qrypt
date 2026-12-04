@@ -153,7 +153,7 @@ func (s *CommandServer) handleOperationsReconcile(w http.ResponseWriter, r *http
 // postcondition that can prove the remote call did not take effect.
 func reconcilableKind(kind string) bool {
 	switch kind {
-	case "mkdir", "create", "remove", "rename", "truncate", "write", "setmodtime", "copy":
+	case "mkdir", "create", "remove", "rename", "truncate", "write", "upload", "setmodtime", "copy":
 		return true
 	}
 	return false

@@ -67,7 +67,7 @@ func TestControlServerExposesProductSurface(t *testing.T) {
 	for _, feature := range capabilities.Features {
 		features[feature] = true
 	}
-	for _, want := range []string{"fs.read", "fs.write", "fs.list", "tasks.control", "tasks.list"} {
+	for _, want := range []string{"fs.read", "fs.upload", "fs.upload.commit", "fs.upload.status", "fs.list", "tasks.control", "tasks.list"} {
 		if !features[want] {
 			t.Fatalf("missing feature %q in %v", want, capabilities.Features)
 		}

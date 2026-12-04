@@ -10,9 +10,10 @@ import (
 	"github.com/yinzhenyu/qrypt/pkg/vfs/diagnostics"
 )
 
-// MaxWriteBytes is the largest body accepted by /v1/fs/write. It is advertised
-// in the capabilities response so a client can size its chunks without
-// guessing, and it is the only place the limit is defined.
+// MaxWriteBytes is the largest body accepted by a single data-plane write
+// request, including one upload chunk. It is advertised in the capabilities
+// response so a client can size its chunks without guessing, and it is the
+// only place the limit is defined.
 const MaxWriteBytes = 64 << 20
 
 // TaskJournal is the durable task journal exposed to command clients. It is
@@ -80,7 +81,7 @@ type CapabilitiesResponse struct {
 	Version         string            `json:"version,omitempty"`
 	Features        []string          `json:"features"`
 	Mounts          []CapabilityMount `json:"mounts"`
-	// WriteBytes is the largest /v1/fs/write body accepted.
+	// WriteBytes is the largest body accepted by one write request.
 	WriteBytes int `json:"write_bytes"`
 }
 
@@ -151,9 +152,10 @@ func (s *CommandServer) capabilityFeatures() []string {
 	// The filesystem routes are registered unconditionally, so the fs features
 	// describe the protocol rather than an installed service.
 	features := []string{
-		"fs.list", "fs.stat", "fs.read", "fs.write", "fs.mkdir",
-		"fs.remove", "fs.rename", "fs.truncate", "fs.copy", "fs.space",
-		"fs.pending", "fs.wait", "fs.invalidate",
+		"fs.list", "fs.stat", "fs.read", "fs.upload", "fs.upload.commit",
+		"fs.upload.status", "fs.mkdir", "fs.remove", "fs.rename",
+		"fs.truncate", "fs.copy", "fs.space", "fs.pending", "fs.wait",
+		"fs.invalidate",
 	}
 	if s.runtime != nil {
 		features = append(features, "runtime.status", "runtime.shutdown")

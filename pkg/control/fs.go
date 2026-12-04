@@ -2,6 +2,8 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yinzhenyu/qrypt/pkg/drive"
 	"github.com/yinzhenyu/qrypt/pkg/vfs"
 )
 
@@ -124,6 +127,12 @@ func (s *CommandServer) handleFS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	op := strings.TrimPrefix(r.URL.Path, "/v1/fs/")
+	if isRetiredFSOperation(op) {
+		writeErrorEnvelope(w, http.StatusGone, CodeEndpointRetired,
+			fmt.Sprintf("fs %s was replaced by the upload session; restart the client", op), false,
+			map[string]any{"replacement": "/v1/fs/upload"})
+		return
+	}
 	if isFSMutation(op) {
 		s.handleFSMutation(w, r, op)
 		return
@@ -131,11 +140,236 @@ func (s *CommandServer) handleFS(w http.ResponseWriter, r *http.Request) {
 	s.handleFSOperation(w, r, op)
 }
 
+// FSUploadStatus is the resume view of one upload session: the accepted size,
+// its mtime and whether an upload is still pending. Clients resume a chunk at
+// Size instead of restarting the file.
+type FSUploadStatus struct {
+	Path    string    `json:"path"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"mod_time,omitempty"`
+	IsDir   bool      `json:"is_dir,omitempty"`
+	Pending bool      `json:"pending"`
+}
+
+// FSUploadResult is the outcome of one commit.
+type FSUploadResult struct {
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	Pending bool   `json:"pending"`
+}
+
+// uploadOffsetMismatchError reports a chunk offset that does not equal the
+// bytes already accepted, so the caller can resume from Accepted.
+type uploadOffsetMismatchError struct {
+	offset   int64
+	accepted int64
+}
+
+func (e *uploadOffsetMismatchError) Error() string {
+	return fmt.Sprintf("upload offset %d does not match the accepted size %d", e.offset, e.accepted)
+}
+
+// handleFSUpload accepts one chunk of a resumable upload. Publication only
+// happens on the commit endpoint; a chunk that succeeds is durable but not
+// visible as a complete file.
+func (s *CommandServer) handleFSUpload(w http.ResponseWriter, r *http.Request) {
+	if s.fs == nil {
+		writeUnavailable(w, "filesystem service unavailable")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	path, err := fsQueryPath(r)
+	if err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	rawOffset := strings.TrimSpace(r.URL.Query().Get("offset"))
+	if rawOffset == "" {
+		writeBadRequest(w, "missing offset")
+		return
+	}
+	offset, err := strconv.ParseInt(rawOffset, 10, 64)
+	if err != nil || offset < 0 {
+		writeBadRequest(w, "offset must be a non-negative integer")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, MaxWriteBytes+1))
+	if err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	if len(data) > MaxWriteBytes {
+		writeBadRequest(w, fmt.Sprintf("upload chunk exceeds %d bytes", MaxWriteBytes))
+		return
+	}
+	sum := sha256.Sum256(data)
+	intent := &mutationIntent{
+		Kind:          "upload",
+		Mount:         mutationMount(path),
+		Path:          path,
+		Offset:        &offset,
+		Length:        int64(len(data)),
+		ContentSHA256: hex.EncodeToString(sum[:]),
+	}
+	s.handleDurableMutation(w, r, "upload", intent, data, func(recorder *bufferedResponseWriter) {
+		accepted, err := s.acceptUploadChunk(r.Context(), path, offset, data)
+		if err != nil {
+			var mismatch *uploadOffsetMismatchError
+			if errors.As(err, &mismatch) {
+				writeErrorEnvelope(recorder, http.StatusConflict, CodeUploadOffsetMismatch, err.Error(), false, map[string]any{
+					"offset":   mismatch.offset,
+					"accepted": mismatch.accepted,
+				})
+				return
+			}
+			writeFSError(recorder, err)
+			return
+		}
+		writeJSON(recorder, map[string]any{"path": path, "offset": accepted, "accepted": accepted})
+	})
+}
+
+// acceptUploadChunk writes one chunk at an explicit offset. Offset zero
+// creates or restarts the path; every other offset must equal the accepted
+// size, so a resumed upload cannot leave a gap or interleave with a second
+// writer unnoticed.
+func (s *CommandServer) acceptUploadChunk(ctx context.Context, path string, offset int64, data []byte) (int64, error) {
+	accepted := int64(0)
+	if offset == 0 {
+		if err := s.fs.Create(ctx, path); err != nil {
+			return 0, err
+		}
+	} else {
+		entry, err := s.fs.Stat(ctx, path)
+		if errors.Is(err, drive.ErrNotFound) {
+			return 0, &uploadOffsetMismatchError{offset: offset, accepted: 0}
+		}
+		if err != nil {
+			return 0, err
+		}
+		if entry.IsDir {
+			return 0, fmt.Errorf("%w: %s is a directory", drive.ErrInvalidInput, path)
+		}
+		if entry.Size != offset {
+			return 0, &uploadOffsetMismatchError{offset: offset, accepted: entry.Size}
+		}
+		accepted = entry.Size
+	}
+	written, err := s.fs.WriteAt(ctx, path, offset, data)
+	if err != nil {
+		return 0, err
+	}
+	return accepted + int64(written), nil
+}
+
+// handleFSUploadCommit publishes the accumulated bytes. Commit is idempotent:
+// flushing an already published path is a no-op, so a retry after a lost
+// response cannot create a second upload.
+func (s *CommandServer) handleFSUploadCommit(w http.ResponseWriter, r *http.Request) {
+	if s.fs == nil {
+		writeUnavailable(w, "filesystem service unavailable")
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w)
+		return
+	}
+	path, err := fsQueryPath(r)
+	if err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	wait := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("wait")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeBadRequest(w, "wait must be a boolean")
+			return
+		}
+		wait = parsed
+	}
+	if err := s.fs.Flush(r.Context(), path); err != nil {
+		writeFSError(w, err)
+		return
+	}
+	if wait {
+		if err := s.fs.WaitPath(r.Context(), path, 30*time.Second); err != nil {
+			writeFSError(w, err)
+			return
+		}
+	}
+	entry, err := s.fs.Stat(r.Context(), path)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
+	writeJSON(w, FSUploadResult{Path: path, Size: entry.Size, Pending: s.uploadPending(r.Context(), path)})
+}
+
+// handleFSUploadStatus supports resume by reporting the accepted size.
+func (s *CommandServer) handleFSUploadStatus(w http.ResponseWriter, r *http.Request) {
+	if s.fs == nil {
+		writeUnavailable(w, "filesystem service unavailable")
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w)
+		return
+	}
+	path, err := fsQueryPath(r)
+	if err != nil {
+		writeBadRequest(w, err.Error())
+		return
+	}
+	entry, err := s.fs.Stat(r.Context(), path)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
+	writeJSON(w, FSUploadStatus{
+		Path:    path,
+		Size:    entry.Size,
+		ModTime: entry.ModTime,
+		IsDir:   entry.IsDir,
+		Pending: s.uploadPending(r.Context(), path),
+	})
+}
+
+// uploadPending reports whether the path still has staged upload work. It is
+// best-effort: a failed listing must not turn a successful chunk or commit
+// into an error, so the caller simply reports no known pending work.
+func (s *CommandServer) uploadPending(ctx context.Context, path string) bool {
+	uploads, err := s.fs.PendingUploads(ctx)
+	if err != nil {
+		return false
+	}
+	for _, upload := range uploads {
+		if upload.Path == path {
+			return true
+		}
+	}
+	return false
+}
+
+// isRetiredFSOperation reports routes that the upload session replaced. They
+// answer 410 for one minor so old clients fail with a clear restart message
+// instead of silently retrying a removed write path.
+func isRetiredFSOperation(op string) bool {
+	switch op {
+	case "create", "write", "flush":
+		return true
+	}
+	return false
+}
+
 // isFSMutation reports whether op writes through the owner filesystem and thus
 // takes an optional idempotency key.
 func isFSMutation(op string) bool {
 	switch op {
-	case "create", "write", "flush", "mkdir", "setmodtime", "remove", "rename", "truncate", "copy":
+	case "mkdir", "setmodtime", "remove", "rename", "truncate", "copy":
 		return true
 	}
 	return false
@@ -149,18 +383,8 @@ func (s *CommandServer) handleFSOperation(w http.ResponseWriter, r *http.Request
 		s.handleFSList(w, r)
 	case "read":
 		s.handleFSRead(w, r)
-	case "create":
-		s.handleFSMutations(w, r, func(ctx context.Context, req fsPathRequest) error {
-			return s.fs.Create(ctx, req.Path)
-		})
-	case "flush":
-		s.handleFSMutations(w, r, func(ctx context.Context, req fsPathRequest) error {
-			return s.fs.Flush(ctx, req.Path)
-		})
 	case "remove":
 		s.handleFSRemove(w, r)
-	case "write":
-		s.handleFSWrite(w, r)
 	case "mkdir":
 		s.handleFSMkdir(w, r)
 	case "setmodtime":
@@ -332,46 +556,6 @@ func writeFSRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 		return false
 	}
 	return true
-}
-
-func (s *CommandServer) handleFSMutations(w http.ResponseWriter, r *http.Request, apply func(context.Context, fsPathRequest) error) {
-	var req fsPathRequest
-	if !writeFSRequest(w, r, &req) {
-		return
-	}
-	if req.Path == "" {
-		writeBadRequest(w, "missing path")
-		return
-	}
-	if err := apply(r.Context(), req); err != nil {
-		writeFSError(w, err)
-		return
-	}
-	writeJSON(w, map[string]any{"path": req.Path, "ok": true})
-}
-
-func (s *CommandServer) handleFSWrite(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w)
-		return
-	}
-	path, err := fsQueryPath(r)
-	if err != nil {
-		writeBadRequest(w, err.Error())
-		return
-	}
-	offset, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
-	data, err := io.ReadAll(io.LimitReader(r.Body, MaxWriteBytes))
-	if err != nil {
-		writeBadRequest(w, err.Error())
-		return
-	}
-	written, err := s.fs.WriteAt(r.Context(), path, offset, data)
-	if err != nil {
-		writeFSError(w, err)
-		return
-	}
-	writeJSON(w, map[string]any{"written": written})
 }
 
 func (s *CommandServer) handleFSRemove(w http.ResponseWriter, r *http.Request) {
@@ -661,29 +845,48 @@ func (c *Client) FSCopy(ctx context.Context, req FSCopyRequest) (json.RawMessage
 	return c.PostJSON(ctx, "/v1/fs/copy", req)
 }
 
-// FSCreate opens (or truncates) a file on the Core.
-func (c *Client) FSCreate(ctx context.Context, path string) error {
-	return c.fsPost(ctx, "/v1/fs/create", fsPathRequest{Path: path})
-}
-
-// FSWriteAt writes data at offset on the Core.
-func (c *Client) FSWriteAt(ctx context.Context, path string, offset int64, data []byte) (int, error) {
-	body, err := c.PostBytes(ctx, "/v1/fs/write?path="+url.QueryEscape(path)+"&offset="+strconv.FormatInt(offset, 10), data)
+// FSUploadChunk sends one resumable-upload chunk and returns the accepted
+// byte count. The caller supplies a stable operation id through the context so
+// a retried chunk replays instead of writing twice.
+func (c *Client) FSUploadChunk(ctx context.Context, path string, offset int64, data []byte) (int64, error) {
+	body, err := c.PostBytes(ctx, "/v1/fs/upload?path="+url.QueryEscape(path)+"&offset="+strconv.FormatInt(offset, 10), data)
 	if err != nil {
 		return 0, err
 	}
 	var result struct {
-		Written int `json:"written"`
+		Accepted int64 `json:"accepted"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		return 0, fmt.Errorf("control: decode fs write: %w", err)
+		return 0, fmt.Errorf("control: decode fs upload: %w", err)
 	}
-	return result.Written, nil
+	return result.Accepted, nil
 }
 
-// FSFlush commits the pending bytes for path.
-func (c *Client) FSFlush(ctx context.Context, path string) error {
-	return c.fsPost(ctx, "/v1/fs/flush", fsPathRequest{Path: path})
+// FSUploadCommit publishes an upload and optionally waits for the resulting
+// remote work to settle.
+func (c *Client) FSUploadCommit(ctx context.Context, path string, wait bool) (FSUploadResult, error) {
+	body, err := c.PostJSON(ctx, "/v1/fs/upload/commit?path="+url.QueryEscape(path)+"&wait="+strconv.FormatBool(wait), struct{}{})
+	if err != nil {
+		return FSUploadResult{}, err
+	}
+	var result FSUploadResult
+	if err := json.Unmarshal(body, &result); err != nil {
+		return FSUploadResult{}, fmt.Errorf("control: decode fs upload commit: %w", err)
+	}
+	return result, nil
+}
+
+// FSUploadStatus reports the accepted size for resuming an interrupted upload.
+func (c *Client) FSUploadStatus(ctx context.Context, path string) (FSUploadStatus, error) {
+	body, err := c.Get(ctx, "/v1/fs/upload/status?path="+url.QueryEscape(path))
+	if err != nil {
+		return FSUploadStatus{}, err
+	}
+	var status FSUploadStatus
+	if err := json.Unmarshal(body, &status); err != nil {
+		return FSUploadStatus{}, fmt.Errorf("control: decode fs upload status: %w", err)
+	}
+	return status, nil
 }
 
 // FSMkdir creates a directory on the Core.
@@ -747,5 +950,8 @@ func (c *Client) PostBytes(ctx context.Context, path string, data []byte) ([]byt
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
+	if id := operationID(ctx); id != "" {
+		req.Header.Set(OperationIDHeader, id)
+	}
 	return c.do(req, path)
 }

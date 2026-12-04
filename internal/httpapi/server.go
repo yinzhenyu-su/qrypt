@@ -10,7 +10,9 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,9 +43,9 @@ type Core interface {
 	FSList(ctx context.Context, path string) ([]control.FSEntry, error)
 	FSReadStream(ctx context.Context, path string, offset, size int64, raw bool) (io.ReadCloser, error)
 	FSPendingUploads(ctx context.Context) ([]vfs.PendingUpload, error)
-	FSCreate(ctx context.Context, path string) error
-	FSWriteAt(ctx context.Context, path string, offset int64, data []byte) (int, error)
-	FSFlush(ctx context.Context, path string) error
+	FSUploadChunk(ctx context.Context, path string, offset int64, data []byte) (int64, error)
+	FSUploadCommit(ctx context.Context, path string, wait bool) (control.FSUploadResult, error)
+	FSUploadStatus(ctx context.Context, path string) (control.FSUploadStatus, error)
 	FSMkdir(ctx context.Context, path string) (control.FSEntry, error)
 	FSRemove(ctx context.Context, path string, dir bool) error
 	FSRename(ctx context.Context, source, destination string) error
@@ -495,14 +497,14 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	wait, _ := strconv.ParseBool(r.URL.Query().Get("wait"))
 	ctx := s.mutationContext(r)
-	if offset == 0 {
-		if err := s.core.FSCreate(ctx, requestPath); err != nil {
-			writeCoreError(w, err)
+	base := control.OperationIDFromContext(ctx)
+	if base == "" {
+		var raw [8]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "generate upload id: "+err.Error(), false)
 			return
 		}
-	} else if _, err := s.core.FSStat(ctx, requestPath); err != nil {
-		writeCoreError(w, err)
-		return
+		base = hex.EncodeToString(raw[:])
 	}
 
 	body := http.MaxBytesReader(w, r.Body, s.opts.MaxUploadBytes)
@@ -512,11 +514,13 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, readErr := body.Read(buf)
 		if n > 0 {
-			if _, err := s.core.FSWriteAt(ctx, requestPath, written, buf[:n]); err != nil {
+			chunkCtx := control.WithOperationID(r.Context(), fmt.Sprintf("%s-%d", base, written))
+			accepted, err := s.core.FSUploadChunk(chunkCtx, requestPath, written, buf[:n])
+			if err != nil {
 				writeCoreError(w, err)
 				return
 			}
-			written += int64(n)
+			written = accepted
 		}
 		if readErr == io.EOF {
 			break
@@ -531,15 +535,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.core.FSFlush(ctx, requestPath); err != nil {
+	result, err := s.core.FSUploadCommit(ctx, requestPath, wait)
+	if err != nil {
 		writeCoreError(w, err)
 		return
-	}
-	if wait {
-		if err := s.core.FSWaitPath(ctx, requestPath, 30*time.Second); err != nil {
-			writeCoreError(w, err)
-			return
-		}
 	}
 	pending, _ := s.pendingFor(r.Context(), requestPath)
 	writeData(w, http.StatusOK, map[string]any{
@@ -553,6 +552,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			"pending": pending,
 		},
 	})
+	_ = result
 }
 
 // handleUploadStatus reports how much of a path has been accepted and whether
@@ -567,13 +567,12 @@ func (s *Server) handleUploadStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "path query is required", false)
 		return
 	}
-	entry, err := s.core.FSStat(r.Context(), requestPath)
+	status, err := s.core.FSUploadStatus(r.Context(), requestPath)
 	if err != nil {
 		writeCoreError(w, err)
 		return
 	}
-	pending, _ := s.pendingFor(r.Context(), requestPath)
-	writeData(w, http.StatusOK, map[string]any{"path": requestPath, "size": entry.Size, "pending": pending})
+	writeData(w, http.StatusOK, map[string]any{"path": requestPath, "size": status.Size, "pending": status.Pending})
 }
 
 func (s *Server) pendingFor(ctx context.Context, requestPath string) (bool, error) {

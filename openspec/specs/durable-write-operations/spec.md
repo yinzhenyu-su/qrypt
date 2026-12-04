@@ -1,7 +1,7 @@
 # durable-write-operations Specification
 
 ## Purpose
-TBD - created by archiving change make-vfs-mutations-recoverable. Update Purpose after archive.
+Give the resident Core one durable record per creating or destructive write operation, so a crash or an uncertain remote outcome can be classified as applied, absent or unknown without replaying a destructive write, and so clients can retry by operation ID without duplicating effects.
 
 ## Requirements
 

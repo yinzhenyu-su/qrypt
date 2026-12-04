@@ -110,25 +110,22 @@ func (c *fakeCore) FSPendingUploads(context.Context) ([]vfs.PendingUpload, error
 	return []vfs.PendingUpload{{Path: "/local/pending.txt", Size: 3}}, nil
 }
 
-func (c *fakeCore) FSCreate(ctx context.Context, path string) error {
+func (c *fakeCore) FSUploadChunk(ctx context.Context, path string, offset int64, data []byte) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.files[path]; !ok {
-		c.files[path] = ""
+	if offset < 0 {
+		return 0, fmt.Errorf("negative offset")
 	}
-	c.lastOpID = control.OperationIDFromContext(ctx)
-	return nil
-}
-
-func (c *fakeCore) FSWriteAt(ctx context.Context, path string, offset int64, data []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	content, ok := c.files[path]
+	if offset == 0 {
+		content = ""
+		ok = true
+	}
 	if !ok {
 		return 0, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
 	}
-	if offset < 0 {
-		return 0, fmt.Errorf("negative offset")
+	if int64(len(content)) != offset {
+		return 0, fmt.Errorf("upload offset mismatch: accepted %d, got %d", len(content), offset)
 	}
 	end := offset + int64(len(data))
 	if end < offset {
@@ -140,10 +137,31 @@ func (c *fakeCore) FSWriteAt(ctx context.Context, path string, offset int64, dat
 	c.files[path] = content[:offset] + string(data) + content[end:]
 	c.lastOpID = control.OperationIDFromContext(ctx)
 	c.writes = append(c.writes, fakeWrite{path: path, offset: offset, data: string(data)})
-	return len(data), nil
+	return end, nil
 }
 
-func (c *fakeCore) FSFlush(context.Context, string) error { return nil }
+func (c *fakeCore) FSUploadCommit(_ context.Context, path string, wait bool) (control.FSUploadResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if wait {
+		c.waits = append(c.waits, path)
+	}
+	content, ok := c.files[path]
+	if !ok {
+		return control.FSUploadResult{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+	}
+	return control.FSUploadResult{Path: path, Size: int64(len(content))}, nil
+}
+
+func (c *fakeCore) FSUploadStatus(_ context.Context, path string) (control.FSUploadStatus, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	content, ok := c.files[path]
+	if !ok {
+		return control.FSUploadStatus{}, fmt.Errorf("%w: %s", drive.ErrNotFound, path)
+	}
+	return control.FSUploadStatus{Path: path, Size: int64(len(content))}, nil
+}
 
 func (c *fakeCore) FSMkdir(_ context.Context, path string) (control.FSEntry, error) {
 	c.mu.Lock()
@@ -558,8 +576,8 @@ func TestUploadWaitAndCSRF(t *testing.T) {
 	if len(core.waits) != 1 || core.waits[0] != "/local/wait.bin" {
 		t.Fatalf("waits = %v", core.waits)
 	}
-	if core.lastOpID != "op-1" {
-		t.Fatalf("operation id = %q, want op-1", core.lastOpID)
+	if !strings.HasPrefix(core.lastOpID, "op-1-") {
+		t.Fatalf("operation id = %q, want op-1-<offset>", core.lastOpID)
 	}
 	core.mu.Unlock()
 

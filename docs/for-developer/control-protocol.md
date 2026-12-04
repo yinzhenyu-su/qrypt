@@ -72,7 +72,7 @@ handshake every time.
 | Field | Meaning |
 | --- | --- |
 | `pid` | Core process |
-| `protocol_version` | Wire protocol version, currently `1` (`command.go:29`) |
+| `protocol_version` | Wire protocol version, currently `2` (`command.go:29`) |
 | `version` | qrypt build version |
 | `config_path` | Absolute config path the Core loaded |
 | `fingerprint` | Config fingerprint; changes when the file changes |
@@ -160,7 +160,7 @@ instead of a second mkdir.
 **Body limits.** An upload chunk carries at most 64 MiB. Larger files are a
 sequence of offset chunks followed by one commit.
 
-## Implemented surface (protocol v1)
+## Implemented surface (protocol v2)
 
 Routes are registered in `pkg/control/command.go:110-128`. `GET` endpoints read
 state; `POST`, `PATCH` and `DELETE` mutate — except the helpers that carry a body
@@ -234,17 +234,18 @@ file. A Core with no mount service answers 503, which is how a client detects
 ### Filesystem data plane
 
 All operations live under `/v1/fs/<op>` (`pkg/control/fs.go:97`). The write
-path is the [upload session](#upload-session-the-only-write-path); `create`,
-`write` and `flush` below are the internal plumbing it replaces.
+path is the [upload session](#upload-session-the-only-write-path); the old
+`create`, `write` and `flush` operations are retired and answer `410
+endpoint_retired`.
 
 | Op | Method | Request | Response |
 | --- | --- | --- | --- |
 | `list` | GET | `?path=` | `{"path","entries":[FSEntry]}` |
 | `stat` | GET | `?path=` | `FSEntry` |
 | `read` | GET | `?path=&offset=&size=&raw=1` | streamed bytes |
-| `create` | POST | `{"path"}` | `{"path","ok":true}` |
-| `write` | POST | `?path=&offset=`, body ≤ 64 MiB | `{"written":n}` |
-| `flush` | POST | `{"path"}` | `{"path","ok":true}` |
+| `upload` | POST | `?path=&offset=`, body ≤ 64 MiB | `{"path","accepted":n}` |
+| `upload/commit` | POST | `?path=&wait=bool` | `FSUploadResult` |
+| `upload/status` | GET | `?path=` | `FSUploadStatus` |
 | `mkdir` | POST | `{"path"}` | `FSEntry` |
 | `remove` | POST | `{"path","dir":bool}` | `{"path","ok":true}` |
 | `rename` | POST | `{"source","destination"}` | `{"source","destination","ok":true}` |
@@ -265,6 +266,8 @@ journal still has to commit.
 `FSCopyRequest` is `{source, destination, recursive, force}` and `copy` invokes
 the driver's direct copy, then invalidates the affected listings — the Core
 hands back the driver document unchanged (`pkg/control/fs.go:28`).
+`FSUploadResult` is `{path, size, pending}`; `FSUploadStatus` is
+`{path, size, mod_time, is_dir, pending}` (`pkg/control/fs.go`).
 
 Notes that clients depend on:
 
@@ -272,10 +275,10 @@ Notes that clients depend on:
   4 GiB file never sits in memory on either side. `offset`/`size` implement
   range reads; `raw=1` returns backend bytes without decryption or read-cache
   transforms and is what `fs cat --raw` uses.
-- `create`, `write`, `flush` are positional overlay primitives. They are not
-  part of the client contract: clients use the upload session and its commit,
-  which owns retry, resume and the staging/direct choice. The three ops are
-  removed from the protocol when `pkg/fsclient` moves onto the session.
+- `create`, `write`, `flush` are retired in protocol v2. They answer `410`
+  with `code=endpoint_retired` and `details.replacement=/v1/fs/upload`, so an
+  old client fails loudly instead of silently keeping a second write path. The
+  matching `FSService` methods stay as internal plumbing used by the session.
 - `wait` is path-scoped: it waits only for the pending uploads and tasks of one
   path, so a busy Core does not fail an unrelated `fs put --wait-timeout`.
 - `idle` is whole-filesystem and blocks until no pending uploads or tasks
@@ -287,47 +290,42 @@ Notes that clients depend on:
 ### Upload session (the only write path)
 
 ```text
-POST   /v1/fs/upload                {"path","size"?,"mode"?,"overwrite"?}
-  → 201 {"upload_id","path","chunk_bytes":67108864,"mode":"staging"|"direct",
-         "staged":true,"expires_at":"2026-11-21T15:00:00Z"}
-GET    /v1/fs/upload/{id}           → {"upload_id","path","received","size",
-                                       "chunk_bytes","staged","state"}
-PUT    /v1/fs/upload/{id}?offset=N  body = chunk
-  → {"received":67108864,"complete":false}
-POST   /v1/fs/upload/{id}/commit    → {"path","bytes","fid"?,"mod_time"?}
-DELETE /v1/fs/upload/{id}           → {"upload_id","aborted":true}
+POST   /v1/fs/upload?path=P&offset=N   body = chunk (≤ 64 MiB)
+  → 200 {"path":P,"accepted":accepted_bytes}
+POST   /v1/fs/upload/commit?path=P&wait=bool   body = {}
+  → 200 {"path":P,"size":n,"pending":bool}
+GET    /v1/fs/upload/status?path=P
+  → 200 {"path":P,"size":n,"mod_time":ts,"is_dir":bool,"pending":bool}
 ```
 
 Rules:
 
-- `mode` defaults to `auto`: staging when the driver cannot accept a direct
-  staged upload, direct otherwise. The Core decides from driver capabilities
-  (`drive.CapabilitySourceUploader`, `drive.CapabilityResumableUploader`),
-  not from client hints.
-- `size` is optional; when present the Core can fail fast on quota and the
-  client can compute progress. Without it, `complete` is only known at commit.
-- Chunks are positional. Re-sending the same `offset` with the same
-  `X-Qrypt-Operation-Id` is a no-op replay; a different length at an offset that
-  was already written answers `409 conflict`. Offsets do not have to arrive in
-  order, so a client can retry one chunk or upload ranges in parallel.
-- `GET` is the resume probe: it reports `received` so an interrupted upload
-  continues instead of restarting. A session with no chunk for the lease
-  window (`expires_at`) is garbage-collected.
-- `commit` publishes the file. It answers after the journal has accepted the
-  operation, so a client that needs the cloud-visible file additionally calls
-  `/v1/fs/wait` for that path (same contract as `fs put -`).
-- `DELETE` aborts and discards staged bytes. Committing twice with the same
-  operation id replays the first answer; without it, the second commit answers
-  `409 conflict`.
-- Limits: 64 MiB per chunk, one open session per path per Core, session count
-  bounded by the Core's staging budget.
+- The session is identified by path, not by an upload id: the Core keeps no
+  session state. `offset` 0 creates or truncates the file; every later offset
+  must equal the accepted byte count, otherwise the Core answers `409
+  upload_offset_mismatch` with `details={offset, accepted}` and writes nothing.
+  Resume by reading `status.size` and continuing from there.
+- Every chunk is a durable write operation: send the
+  same `X-Qrypt-Operation-Id` again and the Core replays the recorded answer
+  instead of writing twice. The recorded postcondition is the byte range hash,
+  so recovery can classify an interrupted chunk as applied instead of guessing;
+  a chunk whose outcome cannot be proven answers `409 outcome_unknown` and is
+  settled only by `qrypt core ops reconcile`.
+- Chunks do not publish. `commit` flushes and publishes the file, is idempotent,
+  and with `wait=true` waits (30s budget) for the path's upload work. The
+  response reports the accepted size and whether remote work is still pending.
+- `status` is the resume probe: `size` is the accepted byte count and `pending`
+  says whether the commit is still uploading. A missing path answers 404.
+- Limits: at most 64 MiB per chunk (clients normally send 8 MiB); one writer
+  per path is assumed, and a second concurrent session is rejected by the
+  offset rule rather than coordinated.
 
-Why a session instead of the primitives: `create` → `write` → `flush` exposes
-overlay internals and forces every client to reimplement retry, resume, chunk
-sizing and staging/direct policy. The mobile layer already models the semantics
-(`staging_only` / `prefer_direct`, resumable item streams); the wire contract is
-where they belong. `pkg/fsclient` and therefore `qrypt fs put` move onto this
-session in the same change, so there is exactly one write path in the product.
+Why a session instead of the primitives: `create` → `write` → `flush` exposed
+overlay internals and forced every client to reimplement retry, resume, chunk
+sizing and staging/direct policy. `pkg/fsclient` and therefore `qrypt fs put`
+now use this session, so there is exactly one write path in the product. The
+mobile layer already models the same semantics (`staging_only` /
+`prefer_direct`, resumable item streams).
 
 ### Tasks
 
@@ -515,7 +513,7 @@ browsing, uploads, downloads, batch actions, a task center and mount management.
 | Entry metadata | `GET /v1/fs/stat` | exists |
 | Read a text or binary range | `GET /v1/fs/read?offset=&size=&raw=` | exists |
 | Download to a local file | `GET /v1/fs/read` stream | exists |
-| Upload text, base64 or a local file | `POST /v1/fs/upload` + `PUT` chunks + `/commit` | **P1** (blocks removing `create`/`write`/`flush`; also moves `pkg/fsclient` and `fs put`) |
+| Upload text, base64 or a local file | `POST /v1/fs/upload` chunks + `/commit` + `/status` | exists (protocol v2) |
 | Pending upload queue | `GET /v1/fs/pending` | exists |
 | Create a directory | `POST /v1/fs/mkdir` | exists |
 | Move or rename | `POST /v1/fs/rename` | exists, **same mount only** (see gap 2) |
@@ -560,13 +558,15 @@ not invention.
 
 ## Rollout order
 
-The additions above are sized so each step can ship on its own. Nothing below
-requires a `protocol_version` bump.
+The additions above are sized so each step can ship on its own. The upload
+session has landed and bumped `protocol_version` to 2 (the first bump, because
+it retires the trio); the remaining steps are additive inside v2.
 
 | Step | Scope | Acceptance |
 | --- | --- | --- |
 | P0 (shipped 0.7.2) | `capabilities`, `core endpoint --json`, `/v1/control/tasks` list+get, `/v1/control/health`, error envelope, this document as the contract | No product feature reads the debug endpoint; a client decides what to show from `capabilities`; no client re-derives the socket path; failures are classified by `code` |
-| P1 | event stream, async operation handles, upload session (with `pkg/fsclient` and `fs put` moved onto it, and `create`/`write`/`flush` removed), list paging, batch actions | The DSH panel renders tasks without polling; a recursive delete reports progress; an interrupted upload resumes; one write path in the product |
+| Protocol v2 (shipped) | upload session, `pkg/fsclient` and `fs put` on it, `create`/`write`/`flush` retired behind `410 endpoint_retired` | An interrupted upload resumes from `status.size`; one write path in the product; an old client fails with `endpoint_retired` |
+| P1 | event stream, async operation handles, list paging, batch actions | The DSH panel renders tasks without polling; a recursive delete reports progress |
 | P2 | HTTP gateway parity (write endpoints, same envelope, SSE), remote auth, generated client from `qrypt api schema` | The same client code works over the socket and over HTTPS with only the transport swapped |
 
 The ordering is deliberate: P0 removes guessing, P1 removes polling and

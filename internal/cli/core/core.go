@@ -358,7 +358,7 @@ func canonicalConfigPath(path string) string {
 
 func verifyCoreStatus(status control.RuntimeStatus, state cliruntime.ConfigState) error {
 	if status.ProtocolVersion != control.ProtocolVersion {
-		return fmt.Errorf("core: resident Core speaks protocol v%d but this client speaks v%d; restart it with `qrypt core stop` and retry", status.ProtocolVersion, control.ProtocolVersion)
+		return fmt.Errorf("core: resident Core speaks protocol v%d but this client speaks protocol v%d; restart it with `qrypt core stop` and retry", status.ProtocolVersion, control.ProtocolVersion)
 	}
 	if status.Version != "" {
 		if want := buildinfo.Current().Version; want != "" && status.Version != want {

@@ -251,10 +251,13 @@ func TestCapabilitiesReportFeaturesAndMounts(t *testing.T) {
 	for _, feature := range capabilities.Features {
 		features[feature] = true
 	}
-	for _, want := range []string{"fs.read", "fs.write", "runtime.status", "runtime.shutdown", "tasks.control", "tasks.list", "mounts.attach", "health.mounts"} {
+	for _, want := range []string{"fs.read", "fs.upload", "fs.upload.commit", "fs.upload.status", "runtime.status", "runtime.shutdown", "tasks.control", "tasks.list", "mounts.attach", "health.mounts"} {
 		if !features[want] {
 			t.Fatalf("missing feature %q in %v", want, capabilities.Features)
 		}
+	}
+	if features["fs.write"] {
+		t.Fatalf("fs.write must not be advertised after the upload session replaces it: %v", capabilities.Features)
 	}
 	if len(capabilities.Mounts) != 2 || capabilities.Mounts[1].State != "failed" {
 		t.Fatalf("mounts = %#v", capabilities.Mounts)
