@@ -193,3 +193,121 @@ func TestOperationStoreLeavesNoTempFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestOperationStoreAbandon(t *testing.T) {
+	store, now := newStoreForTest(t)
+	rec := beginTestOperation(t, store, "op-abandon", "sha256:x")
+	if err := store.MarkStarted(rec); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+	if err := store.MarkUnknown(rec, "outcome_unknown", "timeout"); err != nil {
+		t.Fatalf("MarkUnknown: %v", err)
+	}
+	if err := store.Abandon(rec, "", "operator confirmed the file exists manually"); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	if rec.State != OperationStateAbandoned || rec.Error == nil || rec.Error.Code != "forgotten_by_operator" {
+		t.Fatalf("abandoned record = state %q error %+v", rec.State, rec.Error)
+	}
+	loaded, err := store.Load("op-abandon")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded == nil || loaded.State != OperationStateAbandoned {
+		t.Fatalf("reloaded record = %+v", loaded)
+	}
+	pending, err := store.Pending()
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("Pending after abandon = %d, want 0", len(pending))
+	}
+
+	// Absent and completed records must keep their retry/replay meaning.
+	absent := beginTestOperation(t, store, "op-absent", "sha256:y")
+	if err := store.MarkAbsent(absent); err != nil {
+		t.Fatalf("MarkAbsent: %v", err)
+	}
+	if err := store.Abandon(absent, "", ""); err == nil {
+		t.Fatal("Abandon(absent) succeeded, want error")
+	}
+	done := beginTestOperation(t, store, "op-done", "sha256:z")
+	if err := store.Complete(done, OperationResult{Status: "succeeded"}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	if err := store.Abandon(done, "", ""); err == nil {
+		t.Fatal("Abandon(completed) succeeded, want error")
+	}
+
+	// Abandoned records are terminal and exempt from retention cleanup.
+	*now = now.Add(30 * 24 * time.Hour)
+	reopened, err := newOperationStore(store.Dir(), func() time.Time { return *now })
+	if err != nil {
+		t.Fatalf("newOperationStore: %v", err)
+	}
+	kept, err := reopened.Load("op-abandon")
+	if err != nil || kept == nil {
+		t.Fatalf("abandoned record pruned: rec=%v err=%v", kept, err)
+	}
+}
+
+func TestOperationStorePendingIncludesAttentionStates(t *testing.T) {
+	store, _ := newStoreForTest(t)
+	beginTestOperation(t, store, "op-intent", "sha256:a")
+	started := beginTestOperation(t, store, "op-started", "sha256:b")
+	if err := store.MarkStarted(started); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+	unknown := beginTestOperation(t, store, "op-unknown", "sha256:c")
+	if err := store.MarkStarted(unknown); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+	if err := store.MarkUnknown(unknown, "outcome_unknown", "timeout"); err != nil {
+		t.Fatalf("MarkUnknown: %v", err)
+	}
+	done := beginTestOperation(t, store, "op-done", "sha256:d")
+	if err := store.Complete(done, OperationResult{Status: "succeeded"}); err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+
+	pending, err := store.Pending()
+	if err != nil {
+		t.Fatalf("Pending: %v", err)
+	}
+	got := map[string]bool{}
+	for _, rec := range pending {
+		got[rec.OperationID] = true
+		if !rec.NeedsAttention() {
+			t.Fatalf("pending record %s does not need attention", rec.OperationID)
+		}
+	}
+	for _, id := range []string{"op-intent", "op-started", "op-unknown"} {
+		if !got[id] {
+			t.Errorf("Pending() missing %s", id)
+		}
+	}
+	if got["op-done"] {
+		t.Error("Pending() includes completed record")
+	}
+}
+
+func TestOperationStoreBeginRefusesAbandoned(t *testing.T) {
+	store, _ := newStoreForTest(t)
+	rec := beginTestOperation(t, store, "op-gone", "sha256:g")
+	if err := store.MarkStarted(rec); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+	if err := store.MarkUnknown(rec, "outcome_unknown", "timeout"); err != nil {
+		t.Fatalf("MarkUnknown: %v", err)
+	}
+	if err := store.Abandon(rec, "", "operator gave up"); err != nil {
+		t.Fatalf("Abandon: %v", err)
+	}
+	if _, err := store.Begin("op-gone", "sha256:g", OperationRecord{Kind: "mkdir", Path: "/dir"}); !errors.Is(err, ErrOperationUnknown) {
+		t.Fatalf("Begin(abandoned) error = %v, want ErrOperationUnknown", err)
+	}
+	if rec.State != OperationStateAbandoned {
+		t.Fatalf("abandoned record state changed to %q", rec.State)
+	}
+}

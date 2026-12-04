@@ -44,6 +44,7 @@ const (
 	OperationStateCompleted              = "completed"
 	OperationStateAbsent                 = "absent"
 	OperationStateReconciliationRequired = "reconciliation_required"
+	OperationStateAbandoned              = "abandoned"
 )
 
 var (
@@ -94,10 +95,22 @@ type OperationError struct {
 	Message string `json:"message,omitempty"`
 }
 
-// Terminal reports whether the record will not change again.
+// Terminal reports whether the record will not change again without an
+// explicit operator action.
 func (r *OperationRecord) Terminal() bool {
 	switch r.State {
-	case OperationStateCompleted, OperationStateAbsent, OperationStateReconciliationRequired:
+	case OperationStateCompleted, OperationStateAbsent, OperationStateAbandoned:
+		return true
+	}
+	return false
+}
+
+// NeedsAttention reports whether the record still needs recovery or
+// reconciliation. It is the source of truth for pending listings and counts;
+// reconciliation_required is included because an operator must act on it.
+func (r *OperationRecord) NeedsAttention() bool {
+	switch r.State {
+	case OperationStateIntent, OperationStateStarted, OperationStateReconciliationRequired:
 		return true
 	}
 	return false
@@ -195,7 +208,10 @@ func (s *OperationStore) Begin(id, fingerprint string, intent OperationRecord) (
 			return rec, nil
 		case OperationStateStarted:
 			return nil, ErrOperationInProgress
-		case OperationStateReconciliationRequired:
+		case OperationStateReconciliationRequired, OperationStateAbandoned:
+			// An abandoned record was explicitly given up on; a retry must not
+			// execute the remote write and must not silently become a new
+			// attempt under the same id.
 			return nil, ErrOperationUnknown
 		case OperationStateIntent, OperationStateAbsent:
 			// A crash before the remote call (intent) or a provably absent
@@ -266,6 +282,24 @@ func (s *OperationStore) MarkUnknown(rec *OperationRecord, code, message string)
 	return s.write(rec)
 }
 
+// Abandon moves a reconciliation_required record to the terminal abandoned
+// state after an explicit operator decision. It never applies to records that
+// are still retryable (absent), settled (completed) or unfinished, so an
+// accidental call cannot discard a usable recovery path.
+func (s *OperationStore) Abandon(rec *OperationRecord, code, message string) error {
+	if rec.State != OperationStateReconciliationRequired {
+		return fmt.Errorf("control: operation %s is %q, not reconciliation_required", rec.OperationID, rec.State)
+	}
+	if code == "" {
+		code = "forgotten_by_operator"
+	}
+	rec.State = OperationStateAbandoned
+	rec.CompletedAt = s.now()
+	rec.Result = nil
+	rec.Error = &OperationError{Code: code, Message: message}
+	return s.write(rec)
+}
+
 // List returns records matching filter (nil means all), ordered by creation
 // time. It is intended for read-only status and query surfaces.
 func (s *OperationStore) List(filter func(*OperationRecord) bool) ([]*OperationRecord, error) {
@@ -301,11 +335,7 @@ func (s *OperationStore) List(filter func(*OperationRecord) bool) ([]*OperationR
 // Pending returns the records that still need recovery or reconciliation.
 func (s *OperationStore) Pending() ([]*OperationRecord, error) {
 	return s.List(func(rec *OperationRecord) bool {
-		switch rec.State {
-		case OperationStateIntent, OperationStateStarted, OperationStateReconciliationRequired:
-			return true
-		}
-		return false
+		return rec.NeedsAttention()
 	})
 }
 

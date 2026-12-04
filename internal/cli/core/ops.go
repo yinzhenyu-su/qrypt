@@ -21,18 +21,24 @@ func newOpsCommand(rt cliruntime.Runtime) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ops",
 		Short: "Inspect durable write operations",
-		Long: `Inspect the durable records the resident Core keeps for write operations.
-The records make retries idempotent and tell an interrupted write that needs
-reconciliation apart from one that can be retried.`,
+		Long: `Inspect and reconcile the durable records the resident Core keeps for
+write operations. The records make retries idempotent and tell an interrupted
+write that needs reconciliation apart from one that can be retried.
+
+Reconciliation never replays a remote write: it re-checks each pending record
+against the current filesystem and only settles the ones it can verify.`,
 		Example: `  qrypt core ops list
   qrypt core ops list --state pending
-  qrypt core ops show <operation-id>`,
+  qrypt core ops show <operation-id>
+  qrypt core ops reconcile
+  qrypt core ops reconcile --apply`,
 		Args: cliruntime.CommandGroupArgs(rt, nil),
 		RunE: cliruntime.ShowHelp,
 	}
 	rt.WithPersistentConfigFlag(cmd)
 	cmd.AddCommand(newOpsListCommand(rt))
 	cmd.AddCommand(newOpsShowCommand(rt))
+	cmd.AddCommand(newOpsReconcileCommand(rt))
 	return cmd
 }
 
@@ -157,4 +163,78 @@ func opsClient(ctx context.Context, rt cliruntime.Runtime, cmd *cobra.Command) (
 		return nil, rt.ConfigNotFoundError()
 	}
 	return EnsureClient(ctx, rt, state)
+}
+
+type opsReconcileFlags struct {
+	apply  bool
+	forget []string
+	reason string
+	json   bool
+}
+
+func newOpsReconcileCommand(rt cliruntime.Runtime) *cobra.Command {
+	flags := opsReconcileFlags{}
+	cmd := &cobra.Command{
+		Use:   "reconcile",
+		Short: "Re-check pending operations without rewriting the remote",
+		Long: `Re-check pending write operations and report what each one would settle to.
+This is a dry run unless --apply is given.
+
+Reconciliation never executes a remote write. It settles records whose
+postcondition is verified (applied), records that provably never reached the
+remote (absent), and leaves anything unobservable as reconciliation_required
+for an operator. --forget abandons a reconciliation_required record explicitly
+and requires --apply; the abandoned record stays visible and is never replayed.`,
+		Example: `  qrypt core ops reconcile
+  qrypt core ops reconcile --json
+  qrypt core ops reconcile --apply
+  qrypt core ops reconcile --apply --forget <operation-id> --reason "checked manually"`,
+		Args: cliruntime.NoArgs(rt),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runOpsReconcile(rt, cmd, flags)
+		},
+	}
+	cmd.Flags().BoolVar(&flags.apply, "apply", false, "settle verified records instead of only reporting")
+	cmd.Flags().StringArrayVar(&flags.forget, "forget", nil, "abandon a reconciliation_required operation ID (repeatable; requires --apply)")
+	cmd.Flags().StringVar(&flags.reason, "reason", "", "operator note stored on forgotten records")
+	cmd.Flags().BoolVar(&flags.json, "json", false, "print machine-readable JSON")
+	return cmd
+}
+
+func runOpsReconcile(rt cliruntime.Runtime, cmd *cobra.Command, flags opsReconcileFlags) error {
+	client, err := opsClient(cmd.Context(), rt, cmd)
+	if err != nil {
+		return err
+	}
+	report, err := client.ReconcileOperations(cmd.Context(), control.ReconcileRequest{
+		Apply:  flags.apply,
+		Forget: flags.forget,
+		Reason: flags.reason,
+	})
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if flags.json {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+	if len(report.Entries) == 0 {
+		_, err := fmt.Fprintln(out, "nothing to reconcile")
+		return err
+	}
+	writer := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(writer, "ID\tKIND\tSTATE\tOUTCOME")
+	for _, entry := range report.Entries {
+		fmt.Fprintf(writer, "%s\t%s\t%s\t%s\n", entry.OperationID, entry.Kind, entry.State, entry.Outcome)
+	}
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "\napplied: %d\tforgotten: %d\tunresolved: %d\n", report.Applied, report.Forgotten, report.Unresolved)
+	if report.DryRun {
+		fmt.Fprintln(out, "dry run: no records were changed; pass --apply to settle verified records")
+	}
+	return nil
 }

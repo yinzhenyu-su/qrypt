@@ -288,3 +288,43 @@ func TestOperationQueryAndListHandlers(t *testing.T) {
 		t.Fatalf("list = %+v", response)
 	}
 }
+
+func TestOperationsListPendingView(t *testing.T) {
+	stub := &fsStub{}
+	server, store := newDurableFSTestServer(t, stub)
+	server.handleFS(httptest.NewRecorder(), mutationRequest("/v1/fs/mkdir", `{"path":"/loc/done"}`, "op-done"))
+
+	pending := beginTestOperation(t, store, "op-stuck", "sha256:stuck")
+	if err := store.MarkStarted(pending); err != nil {
+		t.Fatalf("MarkStarted: %v", err)
+	}
+	if err := store.MarkUnknown(pending, "outcome_unknown", "timeout"); err != nil {
+		t.Fatalf("MarkUnknown: %v", err)
+	}
+
+	list := httptest.NewRecorder()
+	server.handleOperationsList(list, httptest.NewRequest(http.MethodGet, "/v1/operations?state=pending", nil))
+	if list.Code != http.StatusOK {
+		t.Fatalf("list status = %d body=%s", list.Code, list.Body.String())
+	}
+	var response OperationsList
+	if err := json.Unmarshal(list.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if len(response.Operations) != 1 || response.Operations[0].OperationID != "op-stuck" {
+		t.Fatalf("pending list = %+v, want only op-stuck", response.Operations)
+	}
+	if response.Pending != 1 {
+		t.Fatalf("pending count = %d, want 1", response.Pending)
+	}
+
+	all := httptest.NewRecorder()
+	server.handleOperationsList(all, httptest.NewRequest(http.MethodGet, "/v1/operations", nil))
+	response = OperationsList{}
+	if err := json.Unmarshal(all.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode all: %v", err)
+	}
+	if response.Pending != 1 {
+		t.Fatalf("unfiltered pending count = %d, want 1", response.Pending)
+	}
+}

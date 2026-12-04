@@ -1,0 +1,41 @@
+## MODIFIED Requirements
+
+### Requirement: Write operation records are durable and recoverable
+
+每个创建型或破坏型写尝试 MUST 在调用远端前持久化 operation 记录（operation ID、请求指纹、目标路径、操作意图、成功后的可验证后置条件），并在远端返回后持久化结果；记录写入 MUST 具备原子性（临时文件 + fsync + rename + 目录 fsync），重启后 MUST 能加载。进程重启或 Core 重新成为 owner 后，未完成记录 MUST 按可验证的远端事实分类为 `applied`、`absent` 或 `unknown`；恢复判定 MUST NOT 依赖内存计数或进程内成功标志。只有 `applied`（后置条件成立）与 `absent`（可证明未生效）可以自动收口；`unknown` MUST 标记为 `reconciliation_required` 并保持可见，MUST NOT 自动重放破坏性步骤。同一 operation ID 的重试 MUST 返回已记录结果，MUST NOT 再次执行远端写；同一 ID 但请求指纹不同 MUST 返回冲突；同一 ID 在途时 MUST NOT 并发发起第二次远端写。状态目录的排他所有者（单 owner Core）是唯一判定与收口写入者。`reconciliation_required` 记录 MUST 只能经由显式的运维对账入口收口或放弃，对账 MUST NOT 重放远端写；被显式放弃的记录 MUST 变为可见的终态并保留审计信息，MUST NOT 被自动保留期清理。
+
+#### Scenario: intent 后崩溃且未调用远端
+
+- **WHEN** 进程在持久化 intent 后、调用远端前崩溃
+- **AND** 记录显示远端调用尚未开始
+- **THEN** 重启后该记录分类为 `absent`
+- **AND** 同 ID 重试可以安全执行一次远端效果
+
+#### Scenario: 远端成功但 result 未落盘
+
+- **WHEN** 远端写成功，但进程在持久化 result 前崩溃
+- **THEN** 重启后根据可验证后置条件分类为 `applied`
+- **AND** 写回记录结果且不重复执行远端写，不产生第二份远端对象
+
+#### Scenario: 无法证明的结果保持可见
+
+- **WHEN** 远端超时或断连，后置条件也无法证明是否成立
+- **THEN** 记录分类为 `unknown` 并标记 `reconciliation_required`
+- **AND** 该记录对查询与 `core status` 可见，且不自动重试
+
+#### Scenario: 客户端重试复用记录
+
+- **WHEN** 客户端用已完成的 operation ID 重试
+- **THEN** 服务端回放已记录结果，不执行远端写
+
+#### Scenario: 多轮恢复幂等
+
+- **WHEN** Core 对同一批未完成记录执行多次恢复
+- **THEN** 分类结果与记录内容保持一致
+- **AND** 不产生额外的远端效果
+
+#### Scenario: 运维显式收口待对账记录
+
+- **WHEN** 运维人员对 `reconciliation_required` 记录执行显式对账并确认后置条件成立
+- **THEN** 记录收口为已完成并保留恢复说明
+- **AND** 不执行远端写

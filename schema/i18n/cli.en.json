@@ -1024,8 +1024,8 @@
   "out.sync.would": "would sync %s -> %s",
   "warn.cli.deprecated": "%s is deprecated and will be removed in the next minor release; use %s instead",
   "cmd.core.ops.short": "Inspect durable write operations",
-  "cmd.core.ops.long": "Inspect the durable records the resident Core keeps for write\noperations. The records make retries idempotent and tell an interrupted write\nthat needs reconciliation apart from one that can be retried.",
-  "cmd.core.ops.example": "  qrypt core ops list\n  qrypt core ops list --state pending\n  qrypt core ops show <operation-id>",
+  "cmd.core.ops.long": "Inspect and reconcile the durable records the resident Core keeps for\nwrite operations. The records make retries idempotent and tell an interrupted\nwrite that needs reconciliation apart from one that can be retried.\n\nReconciliation never replays a remote write: it re-checks each pending record\nagainst the current filesystem and only settles the ones it can verify.",
+  "cmd.core.ops.example": "  qrypt core ops list\n  qrypt core ops list --state pending\n  qrypt core ops show <operation-id>\n  qrypt core ops reconcile\n  qrypt core ops reconcile --apply",
   "cmd.core.ops.list.short": "List durable write operations",
   "cmd.core.ops.list.long": "List durable write operation records. --state pending filters to records\nthat still need recovery or reconciliation; the default lists all retained\nrecords.",
   "cmd.core.ops.list.example": "  qrypt core ops list\n  qrypt core ops list --state pending --json",
@@ -1036,5 +1036,12 @@
   "flag.core.ops.list.json.usage": "print machine-readable JSON",
   "flag.core.ops.list.limit.usage": "maximum number of records to print",
   "flag.core.ops.list.state.usage": "filter by state (intent, started, completed, absent, reconciliation_required, pending)",
-  "flag.core.ops.show.json.usage": "print machine-readable JSON"
+  "flag.core.ops.show.json.usage": "print machine-readable JSON",
+  "cmd.core.ops.reconcile.short": "Re-check pending operations without rewriting the remote",
+  "cmd.core.ops.reconcile.long": "Re-check pending write operations and report what each one would settle to.\nThis is a dry run unless --apply is given.\n\nReconciliation never executes a remote write. It settles records whose\npostcondition is verified (applied), records that provably never reached the\nremote (absent), and leaves anything unobservable as reconciliation_required\nfor an operator. --forget abandons a reconciliation_required record explicitly\nand requires --apply; the abandoned record stays visible and is never replayed.",
+  "cmd.core.ops.reconcile.example": "  qrypt core ops reconcile\n  qrypt core ops reconcile --json\n  qrypt core ops reconcile --apply\n  qrypt core ops reconcile --apply --forget <operation-id> --reason \"checked manually\"",
+  "flag.core.ops.reconcile.apply.usage": "settle verified records instead of only reporting",
+  "flag.core.ops.reconcile.forget.usage": "abandon a reconciliation_required operation ID (repeatable; requires --apply)",
+  "flag.core.ops.reconcile.reason.usage": "operator note stored on forgotten records",
+  "flag.core.ops.reconcile.json.usage": "print machine-readable JSON"
 }

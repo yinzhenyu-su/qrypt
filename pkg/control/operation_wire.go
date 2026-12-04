@@ -454,7 +454,13 @@ func (s *CommandServer) handleOperationsList(w http.ResponseWriter, r *http.Requ
 	}
 	stateFilter := strings.TrimSpace(r.URL.Query().Get("state"))
 	records, err := s.opStore.List(func(rec *OperationRecord) bool {
-		return stateFilter == "" || rec.State == stateFilter
+		if stateFilter == "" {
+			return true
+		}
+		if stateFilter == "pending" {
+			return rec.NeedsAttention()
+		}
+		return rec.State == stateFilter
 	})
 	if err != nil {
 		writeErrorEnvelope(w, http.StatusInternalServerError, CodeUnavailable, "operation store unavailable: "+err.Error(), false, nil)
@@ -467,9 +473,14 @@ func (s *CommandServer) handleOperationsList(w http.ResponseWriter, r *http.Requ
 			break
 		}
 	}
+	all, err := s.opStore.List(nil)
+	if err != nil {
+		writeErrorEnvelope(w, http.StatusInternalServerError, CodeUnavailable, "operation store unavailable: "+err.Error(), false, nil)
+		return
+	}
 	pending := 0
-	for _, rec := range records {
-		if !rec.Terminal() {
+	for _, rec := range all {
+		if rec.NeedsAttention() {
 			pending++
 		}
 	}

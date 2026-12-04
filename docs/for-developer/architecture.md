@@ -192,7 +192,12 @@ the CLI only inspects it (`fs journal`). Durable write-operation records live in
 `<work_dir>/operations/<operation-id>.json`, written atomically (temp file,
 fsync, rename, directory fsync) by the Core before and after each remote write.
 Old binaries ignore that directory, so the records do not change the on-disk
-format they read.
+format they read. `core ops reconcile` is served by the Core, reuses the same
+postcondition classifier as startup recovery, and never performs a remote
+write: it either settles a verified record, proves the call never started
+(`intent` only), or leaves it `reconciliation_required`. `--forget` moves an
+unresolvable record to the `abandoned` terminal state with an operator reason;
+abandoned records stay visible and are excluded from automatic pruning.
 
 ### HTTP Gateway
 

@@ -1024,8 +1024,8 @@
   "out.sync.would": "将同步 %s -> %s",
   "warn.cli.deprecated": "%s 已弃用，将在下一个 minor 版本移除；请改用 %s",
   "cmd.core.ops.short": "查看持久化的写操作记录",
-  "cmd.core.ops.long": "查看常驻 Core 为写操作保留的持久化记录。记录使重试幂等，并能区分需要人工对账的中断写入与可以安全重试的写入。",
-  "cmd.core.ops.example": "  qrypt core ops list\n  qrypt core ops list --state pending\n  qrypt core ops show <operation-id>",
+  "cmd.core.ops.long": "查看并显式对账常驻 Core 保存的写操作记录。记录使重试幂等，并区分需要\n人工对账的中断写与可安全重试的写。\n\n对账从不重放远端写：它重新检查每个待处理记录，只收口能验证的记录。",
+  "cmd.core.ops.example": "  qrypt core ops list\n  qrypt core ops list --state pending\n  qrypt core ops show <operation-id>\n  qrypt core ops reconcile\n  qrypt core ops reconcile --apply",
   "cmd.core.ops.list.short": "列出持久化的写操作",
   "cmd.core.ops.list.long": "列出持久化的写操作记录。--state pending 只列出仍需恢复或对账的记录；默认列出所有保留记录。",
   "cmd.core.ops.list.example": "  qrypt core ops list\n  qrypt core ops list --state pending --json",
@@ -1036,5 +1036,12 @@
   "flag.core.ops.list.json.usage": "输出机器可读的 JSON",
   "flag.core.ops.list.limit.usage": "最多输出的记录数",
   "flag.core.ops.list.state.usage": "按状态过滤（intent、started、completed、absent、reconciliation_required、pending）",
-  "flag.core.ops.show.json.usage": "输出机器可读的 JSON"
+  "flag.core.ops.show.json.usage": "输出机器可读的 JSON",
+  "cmd.core.ops.reconcile.short": "重新检查待处理操作，不重写远端",
+  "cmd.core.ops.reconcile.long": "重新检查待处理的写操作，并报告每个记录将如何收口。除非指定 --apply，\n否则只做演练。\n\n对账永不执行远端写：后置条件已验证的记录收口为 applied，可证明未到达远端的\n记录收口为 absent，无法观测的记录保留为 reconciliation_required 交人工处理。\n--forget 显式放弃 reconciliation_required 记录，且必须与 --apply 一起使用；\n放弃的记录仍可查询，且永不被重放。",
+  "cmd.core.ops.reconcile.example": "  qrypt core ops reconcile\n  qrypt core ops reconcile --json\n  qrypt core ops reconcile --apply\n  qrypt core ops reconcile --apply --forget <operation-id> --reason \"checked manually\"",
+  "flag.core.ops.reconcile.apply.usage": "收口已验证的记录，而不是只报告",
+  "flag.core.ops.reconcile.forget.usage": "放弃指定的 reconciliation_required 操作 ID（可重复，需配合 --apply）",
+  "flag.core.ops.reconcile.reason.usage": "记录在放弃记录中的操作者备注",
+  "flag.core.ops.reconcile.json.usage": "输出机器可读 JSON"
 }

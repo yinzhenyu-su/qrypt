@@ -25,10 +25,15 @@ type fsStub struct {
 	modTimes    [][2]string
 	mkdirCalls  int
 	idleTimeout time.Duration
+	statErr     error
+	statErrPath string
 }
 
 func (s *fsStub) Stat(ctx context.Context, path string) (FSEntry, error) {
 	s.statPath = path
+	if s.statErr != nil && (s.statErrPath == "" || s.statErrPath == path) {
+		return FSEntry{}, s.statErr
+	}
 	return FSEntry{Name: "file.txt", Path: path, Size: 3}, nil
 }
 
