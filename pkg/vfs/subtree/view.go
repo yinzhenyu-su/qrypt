@@ -136,5 +136,31 @@ func (v *View) SubscribeInvalidations(cb func(string)) func() {
 	})
 }
 
+// Space implements vfs.SpaceProvider. A mount-scoped view reports that mount's
+// own capacity when the filesystem breaks space down per mount, so a FUSE
+// session serving one mount does not advertise the whole account's quota; the
+// root view and filesystems without a breakdown report aggregate space.
+func (v *View) Space(ctx context.Context) (drive.Space, error) {
+	if name := strings.TrimPrefix(v.prefix, "/"); name != "" {
+		if mounts, ok := v.fs.(vfs.MountSpaceProvider); ok {
+			for _, mount := range mounts.MountSpaces(ctx) {
+				if mount.Name != name {
+					continue
+				}
+				if mount.Err != nil {
+					return drive.Space{}, mount.Err
+				}
+				return mount.Space, nil
+			}
+		}
+	}
+	provider, ok := v.fs.(vfs.SpaceProvider)
+	if !ok {
+		return drive.Space{}, errors.New("subtree: filesystem does not report space usage")
+	}
+	return provider.Space(ctx)
+}
+
 var _ vfs.FileSystem = (*View)(nil)
 var _ vfs.InvalidationSource = (*View)(nil)
+var _ vfs.SpaceProvider = (*View)(nil)

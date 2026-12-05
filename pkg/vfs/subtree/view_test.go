@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
+	"github.com/yinzhenyu/qrypt/pkg/vfs"
 )
 
 // recorder is a minimal vfs.FileSystem that records the namespace path each
@@ -133,5 +134,80 @@ func TestInvalidationPathsAreMappedAndFiltered(t *testing.T) {
 	want := []string{"/", "/dir/file.txt"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("invalidations = %v, want %v", got, want)
+	}
+}
+
+// spaceFS adds aggregate and per-mount capacity reporting to recorder.
+type spaceFS struct {
+	recorder
+	space  drive.Space
+	mounts []vfs.MountSpace
+}
+
+func (s *spaceFS) Space(context.Context) (drive.Space, error) { return s.space, nil }
+
+func (s *spaceFS) MountSpaces(context.Context) []vfs.MountSpace { return s.mounts }
+
+func TestViewSpaceReportsMountCapacity(t *testing.T) {
+	fs := &spaceFS{
+		space: drive.Space{Total: 100, Free: 40},
+		mounts: []vfs.MountSpace{
+			{Name: "movies", Space: drive.Space{Total: 60, Free: 25}},
+			{Name: "backup", Space: drive.Space{Total: 40, Free: 15}},
+		},
+	}
+	view, err := New(fs, "movies")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	space, err := view.Space(context.Background())
+	if err != nil {
+		t.Fatalf("Space: %v", err)
+	}
+	if space.Total != 60 || space.Free != 25 {
+		t.Fatalf("Space = %+v, want the movies mount capacity", space)
+	}
+}
+
+func TestViewSpaceFallsBackToAggregate(t *testing.T) {
+	fs := &spaceFS{space: drive.Space{Total: 100, Free: 40}}
+	view, err := New(fs, "movies")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	space, err := view.Space(context.Background())
+	if err != nil {
+		t.Fatalf("Space: %v", err)
+	}
+	if space.Total != 100 || space.Free != 40 {
+		t.Fatalf("Space = %+v, want aggregate capacity when no breakdown exists", space)
+	}
+}
+
+func TestRootViewSpaceIsAggregate(t *testing.T) {
+	fs := &spaceFS{
+		space:  drive.Space{Total: 100, Free: 40},
+		mounts: []vfs.MountSpace{{Name: "movies", Space: drive.Space{Total: 60, Free: 25}}},
+	}
+	view, err := New(fs, "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	space, err := view.Space(context.Background())
+	if err != nil {
+		t.Fatalf("Space: %v", err)
+	}
+	if space.Total != 100 || space.Free != 40 {
+		t.Fatalf("Space = %+v, want aggregate capacity for the root view", space)
+	}
+}
+
+func TestViewSpaceUnsupported(t *testing.T) {
+	view, err := New(&recorder{}, "movies")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if _, err := view.Space(context.Background()); err == nil {
+		t.Fatal("Space succeeded, want an error for a filesystem without space reporting")
 	}
 }
