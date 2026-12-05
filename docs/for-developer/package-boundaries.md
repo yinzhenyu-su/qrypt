@@ -10,6 +10,7 @@ preserve an accidental dependency.
 ```text
 cmd/qrypt -> internal/cli -> pkg/core -> pkg/vfs -> pkg/drive
                                       \            ^
+                                       -> pkg/syncer -> pkg/vfs / pkg/drive
                                        -> pkg/task |
                                        -> pkg/share -> pkg/drive / pkg/task
 
@@ -52,7 +53,7 @@ for those contracts.
 | `pkg/vfs/<domain>` | State and transitions for one VFS domain | Cross-domain composition or platform-specific filename policy |
 | `pkg/task` | Generic task state machine, persistence and subscriptions | File-transfer implementations or client transport DTOs |
 | `pkg/share` | Provider-neutral share-link and receive application contract: request/response DTOs, the service interface and secret redaction | Provider protocols, task execution, HTTP transport |
-| `pkg/core` | Stable application facade and runtime composition | Client-specific JSON/gomobile types or provider protocols |
+| `pkg/core` | Stable application facade and runtime composition; composes `pkg/syncer` for Core-executed sync | Client-specific JSON/gomobile types or provider protocols |
 | `pkg/core/internal/*` | Application services hidden behind `core.Core` | Public entry points that let clients bypass `core.Core` |
 | `pkg/mobile` | Gomobile-safe sessions, handles, callbacks and JSON envelopes | VFS/media/task implementation types or business workflows |
 | `pkg/mount` | FUSE translation, handles, mount lifecycle and OS compatibility | Provider calls or provider-independent filesystem semantics |

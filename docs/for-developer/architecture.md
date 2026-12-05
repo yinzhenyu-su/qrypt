@@ -199,6 +199,20 @@ write: it either settles a verified record, proves the call never started
 unresolvable record to the `abandoned` terminal state with an operator reason;
 abandoned records stay visible and are excluded from automatic pruning.
 
+Long operations (`fs rm -r`, `fs cp -r`, VFS↔VFS `fs sync`) have a third
+persistent record: an operation handle under
+`<work_dir>/operations-handles/<operation-id>.json`. The endpoint validates the
+header id and fingerprint, writes the handle atomically, and only then submits
+one or more tasks through the task manager; the handle stores `task_ids` plus
+aggregated progress, and the task journal stays the execution truth. Completion
+or cancellation folds the task outcomes into the handle (`succeeded`,
+`partial_failed`, `failed`, `canceled`; `interrupted` when the task journal can
+no longer prove what happened). Handles are retained for 7 days or the newest
+10,000 terminal handles and are never auto-replayed; the three record kinds are
+deliberately separate because they answer different questions (transport
+idempotency for a single remote write, execution progress for a multi-task
+operation, and per-task history).
+
 ### HTTP Gateway
 
 `internal/httpapi` is the HTTP surface (read-only v1 plus v2 write endpoints).

@@ -1043,5 +1043,14 @@
   "flag.core.ops.reconcile.apply.usage": "settle verified records instead of only reporting",
   "flag.core.ops.reconcile.forget.usage": "abandon a reconciliation_required operation ID (repeatable; requires --apply)",
   "flag.core.ops.reconcile.reason.usage": "operator note stored on forgotten records",
-  "flag.core.ops.reconcile.json.usage": "print machine-readable JSON"
+  "flag.core.ops.reconcile.json.usage": "print machine-readable JSON",
+  "out.fs.operation.detached": "operation %s started (state %s)",
+  "out.fs.operation.waiting": "waiting for operation %s (timeout %s)",
+  "err.fs.operation_timed_out": "operation %s is still %s; it keeps running in the Core",
+  "err.fs.operation_incomplete": "operation %s finished as %s",
+  "err.fs.detach_requires_core": "--detach requires a resident Core",
+  "err.fs.detach_requires_recursive": "detached long operations require a recursive directory operation",
+  "flag.fs.rm.detach.usage": "start the operation in the Core and print the operation ID instead of waiting",
+  "flag.fs.copy.detach.usage": "start the operation in the Core and print the operation ID instead of waiting",
+  "flag.fs.sync.detach.usage": "run the sync in the Core and print the operation ID instead of waiting"
 }

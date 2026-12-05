@@ -148,6 +148,21 @@ func newSession(root string, source, destination Target, flags SessionFlags, ops
 	return p, nil
 }
 
+// SessionKeyPath returns the directory that holds the session for a pair
+// under an explicit sync work directory.
+func SessionKeyPath(workDir string, source, destination Target) string {
+	return filepath.Join(persistRoot(workDir), SessionKey(source, destination))
+}
+
+// HasSession reports whether a resumable session exists for a pair without
+// taking the session lock. It is used by Core recovery to decide whether an
+// interrupted sync can be resumed instead of being declared interrupted.
+func HasSession(workDir string, source, destination Target) bool {
+	dir := SessionKeyPath(workDir, source, destination)
+	_, err := os.Stat(filepath.Join(dir, "plan.json"))
+	return err == nil
+}
+
 // LoadSession opens an existing session for resume. It returns found=false
 // when no session exists for this pair.
 func LoadSession(source, destination Target) (*Session, bool, error) {

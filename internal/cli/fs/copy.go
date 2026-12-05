@@ -32,6 +32,7 @@ func NewCopyCmd(rt cliruntime.Runtime) *cobra.Command {
 	cmd.Flags().Bool("overwrite", false, "deprecated alias for --force")
 	_ = cmd.Flags().MarkHidden("overwrite")
 	cmd.Flags().Bool("json", false, "write JSON output")
+	addDetachFlag(cmd)
 	return cmd
 }
 
@@ -43,6 +44,23 @@ func RunCopy(rt cliruntime.Runtime) func(*cobra.Command, []string) error {
 		}
 		defer cleanup()
 
+		recursive, _ := cmd.Flags().GetBool("recursive")
+		force := copyForce(cmd)
+		if detach, _ := cmd.Flags().GetBool("detach"); detach {
+			ops, ok := fs.(asyncOperations)
+			if !ok {
+				return rt.UsageError(cmd, i18n.FromCommand(cmd).T("err.fs.detach_requires_core"))
+			}
+			if !recursive {
+				return rt.UsageError(cmd, i18n.FromCommand(cmd).T("err.fs.detach_requires_recursive"))
+			}
+			view, err := ops.CopyAsync(ctx, args[0], args[1], true, force)
+			if err != nil {
+				return err
+			}
+			return printOperationHandle(cmd, view)
+		}
+
 		if client, ok := fs.(interface {
 			CopyDirect(context.Context, string, string, bool, bool) (json.RawMessage, error)
 		}); ok {
@@ -53,8 +71,6 @@ func RunCopy(rt cliruntime.Runtime) func(*cobra.Command, []string) error {
 		if !ok {
 			return fmt.Errorf("direct copy requires a filesystem with driver debug resolution")
 		}
-		force := copyForce(cmd)
-		recursive, _ := cmd.Flags().GetBool("recursive")
 		dryRun, _ := cmd.Flags().GetBool("dry-run")
 		entry, err := fs.Stat(ctx, args[0])
 		if err != nil && recursive {

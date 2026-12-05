@@ -133,6 +133,13 @@ func (s *CommandServer) handleFS(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"replacement": "/v1/fs/upload"})
 		return
 	}
+	// A long operation is durable through its handle, not through the
+	// per-call write-operation record: replay belongs to the handle store so
+	// the second request can answer "already accepted/running".
+	if asyncRequested(r) && (op == "remove" || op == "copy") {
+		s.handleFSOperation(w, r, op)
+		return
+	}
 	if isFSMutation(op) {
 		s.handleFSMutation(w, r, op)
 		return
@@ -453,6 +460,25 @@ func (s *CommandServer) handleFSCopy(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, err.Error())
 		return
 	}
+	if asyncRequested(r) {
+		if !req.Recursive {
+			writeErrorEnvelope(w, http.StatusBadRequest, CodeAsyncRequiresRecursive, "async copy requires recursive=true", false, nil)
+			return
+		}
+		handle, replayed, err := s.startLongOperation(r.Context(), r, LongOperationRequest{
+			Kind:        "copy",
+			Path:        req.Source,
+			Destination: req.Destination,
+			Recursive:   true,
+			Overwrite:   req.Force,
+		})
+		if err != nil {
+			writeLongOperationError(w, err)
+			return
+		}
+		writeLongOperationStarted(w, handle, replayed)
+		return
+	}
 	result, err := s.fs.Copy(r.Context(), req)
 	if err != nil {
 		writeFSError(w, err)
@@ -565,6 +591,19 @@ func (s *CommandServer) handleFSRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Path == "" {
 		writeBadRequest(w, "missing path")
+		return
+	}
+	if asyncRequested(r) {
+		if !req.Dir {
+			writeErrorEnvelope(w, http.StatusBadRequest, CodeAsyncRequiresRecursive, "async remove requires recursive=true", false, nil)
+			return
+		}
+		handle, replayed, err := s.startLongOperation(r.Context(), r, LongOperationRequest{Kind: "remove", Path: req.Path, Recursive: true})
+		if err != nil {
+			writeLongOperationError(w, err)
+			return
+		}
+		writeLongOperationStarted(w, handle, replayed)
 		return
 	}
 	if err := s.fs.Remove(r.Context(), req.Path, req.Dir); err != nil {
@@ -954,4 +993,33 @@ func (c *Client) PostBytes(ctx context.Context, path string, data []byte) ([]byt
 		req.Header.Set(OperationIDHeader, id)
 	}
 	return c.do(req, path)
+}
+
+// FSRemoveAsync starts a recursive remove as a long operation and returns its
+// durable handle. The caller supplies a stable operation id through the context
+// to make retries replay the same handle.
+func (c *Client) FSRemoveAsync(ctx context.Context, path string) (OperationHandleView, error) {
+	var out OperationHandleView
+	body, err := c.PostJSON(ctx, "/v1/fs/remove?async=true", fsRemoveRequest{Path: path, Dir: true})
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, fmt.Errorf("control: decode operation handle: %w", err)
+	}
+	return out, nil
+}
+
+// FSCopyAsync starts a recursive copy as a long operation and returns its
+// durable handle.
+func (c *Client) FSCopyAsync(ctx context.Context, req FSCopyRequest) (OperationHandleView, error) {
+	var out OperationHandleView
+	body, err := c.PostJSON(ctx, "/v1/fs/copy?async=true", req)
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return out, fmt.Errorf("control: decode operation handle: %w", err)
+	}
+	return out, nil
 }

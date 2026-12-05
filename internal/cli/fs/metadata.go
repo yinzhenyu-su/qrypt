@@ -81,6 +81,7 @@ func NewRmCmd(rt cliruntime.Runtime) *cobra.Command {
 	}
 	cmd.Flags().Duration("wait-timeout", 30*time.Second, "maximum time to wait for deletion to finish")
 	cmd.Flags().Bool("json", false, "write JSON output")
+	addDetachFlag(cmd)
 	return cmd
 }
 
@@ -99,6 +100,20 @@ func runRm(rt cliruntime.Runtime) func(*cobra.Command, []string) error {
 		entry, err := fs.Stat(ctx, args[0])
 		if err != nil {
 			return err
+		}
+		if detach, _ := cmd.Flags().GetBool("detach"); detach {
+			ops, ok := fs.(asyncOperations)
+			if !ok {
+				return rt.UsageError(cmd, i18n.FromCommand(cmd).T("err.fs.detach_requires_core"))
+			}
+			if !entry.IsDir {
+				return rt.UsageError(cmd, i18n.FromCommand(cmd).T("err.fs.detach_requires_recursive"))
+			}
+			view, err := ops.RemoveAsync(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			return printOperationHandle(cmd, view)
 		}
 		if entry.IsDir {
 			if err := fs.RemoveDir(ctx, args[0]); err != nil {

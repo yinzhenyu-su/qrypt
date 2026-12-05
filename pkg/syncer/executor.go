@@ -34,8 +34,25 @@ type executorFS interface {
 // for a util. waitIdle drains async VFS work between passes. Returns the
 // number of failed items.
 func ExecutePlan(ctx context.Context, fs executorFS, plan []PlanEntry, source, destination Target, session *Session, waitIdle func(context.Context, any) error) int {
+	return executePlan(ctx, fs, plan, source, destination, session, waitIdle, nil)
+}
+
+func executePlan(ctx context.Context, fs executorFS, plan []PlanEntry, source, destination Target, session *Session, waitIdle func(context.Context, any) error, progress func(Progress)) int {
 	var failed atomic.Int64
+	var done atomic.Int64
 	var recordMu sync.Mutex
+	report := func(path string, action Action) {
+		if progress == nil {
+			return
+		}
+		progress(Progress{
+			ItemsTotal:  len(plan),
+			ItemsDone:   int(done.Add(1)),
+			ItemsFailed: int(failed.Load()),
+			CurrentPath: path,
+			Phase:       string(action),
+		})
+	}
 	record := func(path string, action Action, err error) {
 		recordMu.Lock()
 		defer recordMu.Unlock()
@@ -54,6 +71,7 @@ func ExecutePlan(ctx context.Context, fs executorFS, plan []PlanEntry, source, d
 		}
 		err := DeletePath(ctx, fs, entry.Path, destination, entry.IsDir)
 		record(entry.Path, entry.Action, err)
+		report(entry.Path, entry.Action)
 	}
 	// VFS deletes are queued and applied asynchronously; wait for them to
 	// land before creating anything under the same name (--conflict=source
@@ -78,6 +96,7 @@ func ExecutePlan(ctx context.Context, fs executorFS, plan []PlanEntry, source, d
 		}
 		err := Mkdir(ctx, fs, entry.Path, destination)
 		record(entry.Path, entry.Action, err)
+		report(entry.Path, entry.Action)
 	}
 
 	files := make([]PlanEntry, 0, len(plan))
@@ -109,7 +128,11 @@ func ExecutePlan(ctx context.Context, fs executorFS, plan []PlanEntry, source, d
 					return
 				}
 				err := CopyFile(ctx, fs, entry.Path, source, destination, entry.SourceModTime)
+				if os.Getenv("QRYPT_DEBUG_SYNC") != "" {
+					fmt.Fprintf(os.Stderr, "DEBUG CopyFile rel=%s err=%v\n", entry.Path, err)
+				}
 				record(entry.Path, entry.Action, err)
+				report(entry.Path, entry.Action)
 			}
 		}()
 	}

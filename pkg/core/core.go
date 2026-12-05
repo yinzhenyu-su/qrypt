@@ -85,6 +85,7 @@ type Core struct {
 	debugServer              *control.Server
 	controlServer            *control.CommandServer
 	opStore                  *control.OperationStore
+	opHandleStore            *control.OperationHandleStore
 	probeServer              *control.Server
 	// tasksMu guards the lazy construction of tasks. Recovery runs inside
 	// newTaskManager and starts runners that read the task back, so a second

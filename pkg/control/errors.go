@@ -53,6 +53,9 @@ const (
 	CodeUploadOffsetMismatch ErrorCode = "upload_offset_mismatch"
 	// CodeEndpointRetired marks a route replaced by a newer protocol surface.
 	CodeEndpointRetired ErrorCode = "endpoint_retired"
+	// CodeAsyncRequiresRecursive means async execution was requested for an
+	// operation shape that only supports long-operation handles when recursive.
+	CodeAsyncRequiresRecursive ErrorCode = "async_requires_recursive"
 )
 
 // ErrorBody is the payload of a failed response. Message is human-readable and

@@ -50,6 +50,10 @@ func (s *CommandServer) routes() *http.ServeMux {
 	mux.HandleFunc("/v1/control/shutdown", s.handleRuntimeShutdown)
 	mux.HandleFunc("/v1/control/capabilities", s.handleCapabilities)
 	mux.HandleFunc("/v1/control/health", s.handleHealth)
+	mux.HandleFunc("/v1/control/events", s.handleLongOperationEvents)
+	mux.HandleFunc("/v1/control/sync", s.handleSyncOperation)
+	mux.HandleFunc("/v1/control/operations", s.handleLongOperationHandles)
+	mux.HandleFunc("/v1/control/operations/", s.handleLongOperationItem)
 	mux.HandleFunc("/v1/control/tasks", s.handleTasks)
 	mux.HandleFunc("/v1/control/tasks/", s.handleTaskByID)
 	mux.HandleFunc("/v1/control/mounts", s.handleMounts)
@@ -89,28 +93,30 @@ type RuntimeService interface {
 }
 
 type CommandServer struct {
-	network      string
-	address      string
-	service      CommandService
-	runtime      RuntimeService
-	mounts       MountService
-	fs           FSService
-	operations   *operationMemo
-	opStore      *OperationStore
-	opInflightMu sync.Mutex
-	opInflight   map[string]struct{}
-	offline      OfflineService
-	share        shareapi.Service
-	journal      TaskJournal
-	mountHealth  MountHealthSource
-	catalog      MountCatalog
-	server       *http.Server
-	listener     net.Listener
-	stop         context.CancelFunc
-	cancelBase   context.CancelFunc
-	closeOnce    sync.Once
-	closeDone    chan struct{}
-	closeErr     error
+	network       string
+	address       string
+	service       CommandService
+	runtime       RuntimeService
+	mounts        MountService
+	fs            FSService
+	operations    *operationMemo
+	opStore       *OperationStore
+	handleStore   *OperationHandleStore
+	handleService OperationHandleService
+	opInflightMu  sync.Mutex
+	opInflight    map[string]struct{}
+	offline       OfflineService
+	share         shareapi.Service
+	journal       TaskJournal
+	mountHealth   MountHealthSource
+	catalog       MountCatalog
+	server        *http.Server
+	listener      net.Listener
+	stop          context.CancelFunc
+	cancelBase    context.CancelFunc
+	closeOnce     sync.Once
+	closeDone     chan struct{}
+	closeErr      error
 }
 
 func NewCommandServer(endpoint string, service CommandService) (*CommandServer, error) {

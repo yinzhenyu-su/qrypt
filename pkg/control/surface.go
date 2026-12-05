@@ -169,6 +169,12 @@ func (s *CommandServer) capabilityFeatures() []string {
 	if s.journal != nil {
 		features = append(features, "tasks.list")
 	}
+	if s.handleService != nil {
+		features = append(features, "fs.operations", "fs.operations.stream")
+		if supporter, ok := s.handleService.(SyncOperationSupporter); ok && supporter.SupportsSyncOperation() {
+			features = append(features, "fs.sync.operation")
+		}
+	}
 	if s.mountHealth != nil {
 		features = append(features, "health.mounts")
 	}

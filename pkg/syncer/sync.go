@@ -25,6 +25,20 @@ type Request struct {
 	CompareMode string
 	Conflict    string
 	Resume      bool
+	// OnProgress, when set, receives one sample per executed plan entry. It
+	// runs on the executing goroutine and must not block.
+	OnProgress func(Progress)
+}
+
+// Progress is the per-entry progress of an executing sync plan. It is
+// reported through Request.OnProgress and mirrored into long-operation handles
+// so clients can watch a sync without reading the session journal.
+type Progress struct {
+	ItemsTotal  int
+	ItemsDone   int
+	ItemsFailed int
+	CurrentPath string
+	Phase       string
 }
 
 // WaitIdle drains asynchronous VFS work (uploads, queued deletes) so the
@@ -111,7 +125,7 @@ func Run(ctx context.Context, fs executorFS, waitIdle WaitIdle, req Request) (Re
 			persist.Remove()
 			return Result{}, fmt.Errorf("create sync destination: %w", err)
 		}
-		failed := ExecutePlan(ctx, fs, plan, req.Source, req.Destination, persist, waitIdle)
+		failed := executePlan(ctx, fs, plan, req.Source, req.Destination, persist, waitIdle, req.OnProgress)
 		result.Summary.Failed = failed
 		// Wait for async VFS uploads to land so the destination is actually
 		// synced when the command returns. No deadline: transfer size is
@@ -160,7 +174,7 @@ func resume(ctx context.Context, fs executorFS, waitIdle WaitIdle, req Request) 
 	if err := EnsureRoot(ctx, fs, req.Destination); err != nil {
 		return result, fmt.Errorf("create sync destination: %w", err)
 	}
-	failed := ExecutePlan(ctx, fs, pending, req.Source, req.Destination, persist, waitIdle)
+	failed := executePlan(ctx, fs, pending, req.Source, req.Destination, persist, waitIdle, req.OnProgress)
 	result.Summary.Failed = failed
 	// No deadline: the original run had no bound on transfer size and a
 	// fixed timeout would report a slow upload as failed.

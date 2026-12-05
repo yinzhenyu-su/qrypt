@@ -420,34 +420,62 @@ Ordered by value for existing clients. These land before the v1 freeze; after
 the first third-party client ships, changes follow
 [Compatibility rules](#compatibility-rules-for-future-changes) instead.
 
+### Long operation handles (shipped, protocol v2)
+
+Recursive remove, recursive copy and VFS-to-VFS `fs sync` run as durable
+operations inside the Core:
+
+```text
+POST /v1/fs/remove   {"path": "/x", "recursive": true, "async": true}
+POST /v1/fs/copy     {"source": "/a", "destination": "/b", "recursive": true, "async": true}
+POST /v1/control/sync {"source": "/a", "destination": "/b", "delete": false}
+                     → 202 {"operation_id": "…", "state": "queued", …}
+GET  /v1/control/operations/{id}          → snapshot (progress, task_ids, result)
+GET  /v1/control/operations?state=pending&limit=50
+GET  /v1/control/operations/{id}/wait?timeout=30s
+POST /v1/control/operations/{id}/cancel   → 202 (canceling, no rollback)
+GET  /v1/control/events?operation={id}&after={revision}   → SSE snapshots
+```
+
+* `async=true` requires `recursive=true`; otherwise the Core returns
+  `400 async_requires_recursive`. Without `async` the call stays synchronous and
+  keeps its existing response shape.
+* The handle is written atomically under `<state dir>/operations-handles/`
+  before any task is submitted, so a crash can leave at most an `interrupted`
+  handle, never unobservable work. Re-sending the same
+  `X-Qrypt-Operation-Id` with the same request replays the handle
+  (`202` while non-terminal, `200` with `replayed=true` once terminal); a
+  different request under the same id is `409 operation_conflict`.
+* States: `queued`, `running`, `canceling`, `succeeded`, `partial_failed`,
+  `failed`, `canceled`, `interrupted`. `interrupted` is not terminal: it is never
+  auto-replayed and is reported until an operator decides what to do.
+* Cancel stops remaining work but never rolls back applied effects; the result
+  reports `succeeded`/`failed`/`canceled` counts so `partial_failed` is visible.
+* Terminal handles are retained for 7 days or the newest 10,000 terminal
+  handles (whichever comes first). Non-terminal handles, including
+  `interrupted`, are never pruned. That window is also the idempotency window.
+* If the task journal pruned the per-item details, the handle result carries
+  `details_expired=true` but stays queryable for its retention window.
+* Sync is Core-executed only when both sides are virtual paths. A local side is
+  `400 sync_requires_virtual_paths` (the CLI keeps running that combination in
+  the CLI process). `dry_run=true` executes the plan synchronously and returns
+  the plan JSON without creating a handle.
+* Capabilities `fs.operations`, `fs.operations.stream` and
+  `fs.sync.operation` announce the surface. Protocol stays v2; the additions are
+  feature-gated.
+
 ### Event stream
 
 ```text
-GET /v1/control/events?filter=tasks,uploads,mounts
-→ SSE: task.created|task.updated|task.finished, upload.progress,
-       mount.attached|mount.detached, core.busy, config.reloaded
+GET /v1/control/events?operation={id}&after={revision}   (shipped in protocol v2)
+GET /v1/control/events?filter=tasks,uploads,mounts       (still planned)
 ```
 
-Why: every client currently polls. The desktop and the DSH panel poll the task
-journal every few seconds, which costs a request per client per interval and
-still shows stale progress. The HTTP gateway already exposes SSE `/v1/events`
-over the Core's task journal; the control endpoint should expose the same stream
-so local clients stop polling.
-
-### Async operation handles
-
-```text
-POST /v1/fs/remove   {"path": "/x", "recursive": true}  → 202 {"operation_id": "..."}
-POST /v1/fs/copy     {"source": "/a", "destination": "/b", "recursive": true}
-GET  /v1/control/operations/{id}   → {"state": "running", "progress": {...}, "result": {...}}
-POST /v1/control/operations/{id}/cancel
-```
-
-Why: recursive delete, cross-mount copy, `fs sync` and offline downloads are long
-operations. Today a client can only block on the request or time out, and the
-idempotency key records the final answer but exposes no progress. Operation ids
-are the natural generalisation of `X-Qrypt-Operation-Id`: the same key would both
-deduplicate and name the handle.
+The shipped form streams one handle's snapshots as SSE `data:` frames whose
+`id:` is the handle revision; reconnect with `after=` to resume without gaps.
+The broader filtered stream (task.created/updated/finished, upload.progress,
+mount.attached/detached, core.busy, config.reloaded) is still planned: every
+client still polls the task journal for non-fs events.
 
 ### Query surface
 
@@ -478,11 +506,24 @@ retry once.
 `read` calls for large ones. Do not read a file twice to decide whether it is
 binary; look at the first few KiB with `size=`.
 
-**Upload a file.** `POST /v1/fs/upload`, then `PUT` chunks of at most 64 MiB,
-each with its own operation id so a retry of that chunk replays instead of
-rewriting. Report progress from `received`; an interrupted upload resumes from
-`GET /v1/fs/upload/{id}`. After `commit`, call `/v1/fs/wait` for the path if the
-caller needs the file visible in the cloud — the same contract as `fs put -`.
+**Upload a file.** `POST /v1/fs/upload?path=&offset=` with one chunk body of at
+most 64 MiB per request (clients typically use 8 MiB), each with its own
+`X-Qrypt-Operation-Id` derived from the session base id + offset so a retry of
+that chunk replays instead of rewriting. `offset=0` creates or restarts the
+path; a non-zero offset must equal the accepted size, otherwise the Core answers
+`409 upload_offset_mismatch` with `{offset, accepted}` in `details`. Resume by
+reading `GET /v1/fs/upload/status?path=` (`size`) after an interruption. After
+`POST /v1/fs/upload/commit?path=&wait=`, the file is flushed; `wait=1` additionally
+blocks until the upload is visible in the cloud — the same contract as
+`fs put -`. The old `create`/`write`/`flush` trio answers `410 endpoint_retired`.
+
+**Run a long operation.** Send `async=true` for recursive remove/copy (or use
+`POST /v1/control/sync`), keep the returned `operation_id`, then poll
+`GET /v1/control/operations/{id}` or stream
+`GET /v1/control/events?operation={id}&after=` with the last revision seen.
+`/wait?timeout=` returns the current snapshot with `timed_out=true` when the
+operation is still running. Cancelling is advisory: applied effects are not
+rolled back, and the terminal result reports partial counts.
 
 **Cancel work.** Task cancellation is by id and applies to the task, not to the
 client's request. A client that wants to abandon its own long poll should close
@@ -517,8 +558,9 @@ browsing, uploads, downloads, batch actions, a task center and mount management.
 | Pending upload queue | `GET /v1/fs/pending` | exists |
 | Create a directory | `POST /v1/fs/mkdir` | exists |
 | Move or rename | `POST /v1/fs/rename` | exists, **same mount only** (see gap 2) |
-| Delete file or directory | `POST /v1/fs/remove` | exists |
-| Copy, recursive | `POST /v1/fs/copy` | exists |
+| Delete file or directory | `POST /v1/fs/remove` (`async=true` for recursive) | exists (protocol v2; async returns a handle) |
+| Copy, recursive | `POST /v1/fs/copy` (`async=true`) | exists (protocol v2; async returns a handle) |
+| Sync two mounts on the Core | `POST /v1/control/sync` | exists (protocol v2) |
 | Task list with type, state, progress, target, actions | `GET /v1/control/tasks`, `/tasks/{id}` | exists (0.7.2) |
 | Cancel or retry a task | `POST /v1/control/tasks/cancel`, `/retry` with `{"id"}` | exists |
 | Share links: list, create, delete | `/v1/control/share/links*` | exists |
@@ -526,8 +568,9 @@ browsing, uploads, downloads, batch actions, a task center and mount management.
 | Classify a failure without parsing prose | error envelope with `code` | exists (0.7.2) |
 | Decide which controls to show (no mount service, no share, no task center) | `GET /v1/control/capabilities` | exists (0.7.2) |
 | Discover socket path, protocol version, fingerprint | `qrypt core endpoint --json` + `capabilities` | exists (0.7.2) |
-| Live task and upload progress instead of polling | `GET /v1/control/events` (SSE) | P1 |
-| Progress and cancellation for long operations | operation handles | P1 |
+| Live progress for long operations | `GET /v1/control/events?operation=` (SSE) | exists (protocol v2) |
+| Live task and upload progress instead of polling | `GET /v1/control/events?filter=` (SSE) | P1 |
+| Progress and cancellation for long operations | `GET /v1/control/operations/{id}` + `/wait` + `/cancel` | exists (protocol v2) |
 | Batch delete/move/copy in one request | `POST /v1/fs/batch` | P2 (clients loop today) |
 | Browse diagnostics as a human | debug endpoint | unstable, never a product dependency |
 

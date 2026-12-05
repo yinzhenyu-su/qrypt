@@ -240,6 +240,16 @@ func uploadChunkOperationID(base string, offset int64) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// SyncOperation asks the resident Core to run a sync as a long operation.
+func (f *FS) SyncOperation(ctx context.Context, req control.SyncOperationRequest) (control.OperationHandleView, error) {
+	return f.client.SyncOperation(mutationContext(ctx), req)
+}
+
+// SyncDryRun asks the resident Core for a sync plan without creating a handle.
+func (f *FS) SyncDryRun(ctx context.Context, req control.SyncOperationRequest) (json.RawMessage, error) {
+	return f.client.SyncDryRun(mutationContext(ctx), req)
+}
+
 // UploadCommit publishes a completed upload stream and optionally waits for the
 // staging generation to flush. It is idempotent: the Core records chunk
 // outcomes, so repeating commit only repeats a harmless flush.
@@ -329,4 +339,45 @@ func (f *FS) DebugResolve(ctx context.Context, path string, includeRemoteName bo
 		out.RemoteName = info.RemoteName
 	}
 	return out, nil
+}
+
+// RemoveAsync starts a recursive remove as a long operation and returns its
+// durable handle. Callers keep the operation id stable through the context so a
+// retry replays the same handle instead of starting a second deletion.
+func (f *FS) RemoveAsync(ctx context.Context, path string) (control.OperationHandleView, error) {
+	view, err := f.client.FSRemoveAsync(ctx, path)
+	if err != nil {
+		return view, mapFSError(err)
+	}
+	return view, nil
+}
+
+// CopyAsync starts a recursive copy as a long operation.
+func (f *FS) CopyAsync(ctx context.Context, source, destination string, recursive, force bool) (control.OperationHandleView, error) {
+	view, err := f.client.FSCopyAsync(ctx, control.FSCopyRequest{
+		Source:      source,
+		Destination: destination,
+		Recursive:   recursive,
+		Force:       force,
+	})
+	if err != nil {
+		return view, mapFSError(err)
+	}
+	return view, nil
+}
+
+// OperationHandleGet fetches one long-operation handle.
+func (f *FS) OperationHandleGet(ctx context.Context, id string) (control.OperationHandleView, error) {
+	return f.client.OperationHandleGet(ctx, id)
+}
+
+// OperationHandleWait blocks until the handle is terminal or the timeout
+// expires. A timed-out wait never cancels the operation.
+func (f *FS) OperationHandleWait(ctx context.Context, id string, timeout time.Duration) (control.OperationHandleWaitResult, error) {
+	return f.client.OperationHandleWait(ctx, id, timeout)
+}
+
+// OperationHandleCancel asks the Core to stop a long operation.
+func (f *FS) OperationHandleCancel(ctx context.Context, id string) (control.OperationHandleView, error) {
+	return f.client.OperationHandleCancel(ctx, id)
 }

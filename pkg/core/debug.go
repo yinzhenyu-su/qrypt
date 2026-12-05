@@ -90,6 +90,17 @@ func (c *Core) StartControlServer(ctx context.Context, listen string) error {
 		return err
 	}
 	server.SetOperationStore(store)
+	handleStore, err := c.operationHandleStore()
+	if err != nil {
+		_ = server.Close(context.Background())
+		return err
+	}
+	var handleService *coreOperationHandleService
+	if handleStore != nil {
+		server.SetOperationHandleStore(handleStore)
+		handleService = &coreOperationHandleService{core: c, ctx: ctx}
+		server.SetOperationHandleService(handleService)
+	}
 	server.SetTaskJournal(c)
 	server.SetMountCatalog(coreMountCatalog{core: c})
 	if source, ok := c.fs.(control.MountHealthSource); ok {
@@ -107,6 +118,12 @@ func (c *Core) StartControlServer(ctx context.Context, listen string) error {
 	if err := server.RecoverOperations(recoveryCtx); err != nil && recoveryCtx.Err() == nil {
 		_ = server.Close(context.Background())
 		return fmt.Errorf("core: recover operations: %w", err)
+	}
+	if handleService != nil && handleStore != nil {
+		if err := handleService.RecoverOperations(recoveryCtx, handleStore); err != nil && recoveryCtx.Err() == nil {
+			_ = server.Close(context.Background())
+			return fmt.Errorf("core: recover operation handles: %w", err)
+		}
 	}
 	c.controlServer = server
 	return nil

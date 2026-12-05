@@ -222,12 +222,13 @@ func (s catalogStub) Mounts(context.Context) ([]CapabilityMount, error) { return
 
 func TestCapabilitiesReportFeaturesAndMounts(t *testing.T) {
 	server := &CommandServer{
-		service:     &commandServiceStub{},
-		journal:     &journalStub{},
-		catalog:     catalogStub{mounts: []CapabilityMount{{Name: "one", Path: "/one"}, {Name: "bad", State: "failed"}}},
-		mounts:      &mountServiceStub{},
-		mountHealth: healthSourceStub{},
-		runtime:     &runtimeServiceStub{status: RuntimeStatus{PID: 7, Version: "0.7.2", ProtocolVersion: ProtocolVersion}},
+		service:       &commandServiceStub{},
+		journal:       &journalStub{},
+		catalog:       catalogStub{mounts: []CapabilityMount{{Name: "one", Path: "/one"}, {Name: "bad", State: "failed"}}},
+		mounts:        &mountServiceStub{},
+		mountHealth:   healthSourceStub{},
+		handleService: &fakeOperationHandleService{},
+		runtime:       &runtimeServiceStub{status: RuntimeStatus{PID: 7, Version: "0.7.2", ProtocolVersion: ProtocolVersion}},
 	}
 	resp := httptest.NewRecorder()
 	server.handleCapabilities(resp, httptest.NewRequest(http.MethodGet, "/v1/control/capabilities", nil))
@@ -251,7 +252,7 @@ func TestCapabilitiesReportFeaturesAndMounts(t *testing.T) {
 	for _, feature := range capabilities.Features {
 		features[feature] = true
 	}
-	for _, want := range []string{"fs.read", "fs.upload", "fs.upload.commit", "fs.upload.status", "runtime.status", "runtime.shutdown", "tasks.control", "tasks.list", "mounts.attach", "health.mounts"} {
+	for _, want := range []string{"fs.read", "fs.upload", "fs.upload.commit", "fs.upload.status", "runtime.status", "runtime.shutdown", "tasks.control", "tasks.list", "mounts.attach", "health.mounts", "fs.operations", "fs.operations.stream"} {
 		if !features[want] {
 			t.Fatalf("missing feature %q in %v", want, capabilities.Features)
 		}
