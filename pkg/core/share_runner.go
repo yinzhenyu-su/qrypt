@@ -16,7 +16,21 @@ const (
 	defaultShareVerifyInterval = 300 * time.Millisecond
 	maxShareListPages          = 50
 	defaultShareVerifyAttempts = 10
+
+	// A file-level selection walks into folders so it can rank real files: a
+	// folder entry carries no size, so ranking only top-level entries would
+	// pick a folder and save its entire subtree. The bounds keep a pathological
+	// share from stalling the task; exceeding them fails the selection instead
+	// of silently saving something the caller did not ask for.
+	maxShareExpandDepth = 6
+	maxShareExpandDirs  = 400
+	maxShareExpandFiles = 5000
 )
+
+// errShareExpandTooLarge reports a share too deep or too large to rank by file.
+var errShareExpandTooLarge = fmt.Errorf(
+	"share: selection needs more entries than the expansion limit (%d folders / %d files); use --include or --select all",
+	maxShareExpandDirs, maxShareExpandFiles)
 
 // shareRun is one execution of a share task. It rebuilds itself from the
 // persisted detail, so a retry or a restart resumes provider work instead of
@@ -468,8 +482,13 @@ func (r *shareRun) markVerified(verified bool) {
 }
 
 func (r *shareRun) listAll(ctx context.Context, session drive.ShareSession) ([]drive.ShareEntry, error) {
+	return r.listShareDir(ctx, session, "0")
+}
+
+// listShareDir lists one share folder, following provider pagination.
+func (r *shareRun) listShareDir(ctx context.Context, session drive.ShareSession, dirID string) ([]drive.ShareEntry, error) {
 	var entries []drive.ShareEntry
-	dir := drive.SharePath{ID: "0"}
+	dir := drive.SharePath{ID: dirID}
 	cursor := ""
 	for page := 0; page < maxShareListPages; page++ {
 		result, err := r.receiver.ListShareEntries(ctx, session, dir, cursor)
@@ -485,7 +504,112 @@ func (r *shareRun) listAll(ctx context.Context, session drive.ShareSession) ([]d
 	return entries, nil
 }
 
-// selected applies the neutral selection to the share's top-level entries.
+// selectionWantsFiles reports whether the selection ranks or matches individual
+// files rather than whole share entries. A selector that names a folder still
+// keeps that folder whole; see expandShareDir.
+func (r *shareRun) selectionWantsFiles() bool {
+	selection := r.detail.selectionTask()
+	if selection.Mode == task.OfflineSelectionInclude {
+		return len(selection.Include) > 0
+	}
+	return selection.Mode == task.OfflineSelectionLargest && selection.Largest > 0
+}
+
+// keepsFolderWhole reports whether an include selector names this folder, which
+// means the caller asked for the folder rather than the files it happens to
+// hold.
+func keepsFolderWhole(selection task.OfflineSelection, name string) bool {
+	if selection.Mode != task.OfflineSelectionInclude {
+		return false
+	}
+	return offlineMatches(name, selection.Include, nil)
+}
+
+// shareExpansion bounds how much of a share a file-level selection walks.
+type shareExpansion struct {
+	dirs  int
+	files int
+}
+
+func (e *shareExpansion) addDir() error {
+	e.dirs++
+	if e.dirs > maxShareExpandDirs {
+		return errShareExpandTooLarge
+	}
+	return nil
+}
+
+func (e *shareExpansion) addFile() error {
+	e.files++
+	if e.files > maxShareExpandFiles {
+		return errShareExpandTooLarge
+	}
+	return nil
+}
+
+// expandSelectionFiles replaces folder entries with the files they contain so a
+// file-level selection can rank real files. Non-folder entries pass through.
+func (r *shareRun) expandSelectionFiles(ctx context.Context, session drive.ShareSession, entries []drive.ShareEntry) ([]drive.ShareEntry, error) {
+	expansion := &shareExpansion{}
+	selection := r.detail.selectionTask()
+	files := make([]drive.ShareEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir {
+			if err := expansion.addFile(); err != nil {
+				return nil, err
+			}
+			files = append(files, entry)
+			continue
+		}
+		if keepsFolderWhole(selection, entry.Name) {
+			files = append(files, entry)
+			continue
+		}
+		expanded, err := r.expandShareDir(ctx, session, entry, 1, expansion, selection)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, expanded...)
+	}
+	return files, nil
+}
+
+// expandShareDir lists a folder and recurses into its subfolders.
+func (r *shareRun) expandShareDir(ctx context.Context, session drive.ShareSession, dir drive.ShareEntry, depth int, expansion *shareExpansion, selection task.OfflineSelection) ([]drive.ShareEntry, error) {
+	if depth > maxShareExpandDepth {
+		return nil, errShareExpandTooLarge
+	}
+	if err := expansion.addDir(); err != nil {
+		return nil, err
+	}
+	children, err := r.listShareDir(ctx, session, dir.ID)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]drive.ShareEntry, 0, len(children))
+	for _, child := range children {
+		if !child.IsDir {
+			if err := expansion.addFile(); err != nil {
+				return nil, err
+			}
+			files = append(files, child)
+			continue
+		}
+		if keepsFolderWhole(selection, child.Name) {
+			files = append(files, child)
+			continue
+		}
+		sub, err := r.expandShareDir(ctx, session, child, depth+1, expansion, selection)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, sub...)
+	}
+	return files, nil
+}
+
+// selected applies the neutral selection to the listed entries. File-level
+// selectors get folders expanded first, so entries are usually files.
 func (r *shareRun) selected(entries []drive.ShareEntry) []drive.ShareEntry {
 	files := make([]drive.OfflineFile, len(entries))
 	for i, entry := range entries {

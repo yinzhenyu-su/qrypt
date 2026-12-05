@@ -88,7 +88,7 @@ func resolveSelection(cmd *cobra.Command) (task.OfflineSelection, error) {
 }
 
 func addSelectionFlags(cmd *cobra.Command) {
-	cmd.Flags().String("select", "", "file selection: all or largest[:N]")
+	cmd.Flags().String("select", "", "file selection: all or largest[:N] (folders are expanded, so N counts files)")
 	cmd.Flags().StringArray("include", nil, "include file name glob (repeatable)")
 	cmd.Flags().StringArray("exclude", nil, "exclude file name glob (repeatable)")
 }

@@ -161,6 +161,12 @@ func (r *shareRun) listSelected(ctx context.Context, session drive.ShareSession)
 	if err != nil {
 		return nil, err
 	}
+	if r.selectionWantsFiles() {
+		entries, err = r.expandSelectionFiles(ctx, session, entries)
+		if err != nil {
+			return nil, err
+		}
+	}
 	selected := r.selected(entries)
 	if len(selected) == 0 {
 		return nil, drive.NewShareError(drive.ShareErrNotFound, "", "no share entry matched the selection")
@@ -190,6 +196,17 @@ func (r *shareRun) saveSelected(ctx context.Context, update task.UpdateFunc, ses
 		},
 	}
 	request.Normalize()
+	// A provider save carries one source folder, so a selection that spans
+	// several folders is submitted once per folder and merged afterwards.
+	if groups := shareEntryGroups(entries); len(groups) > 1 {
+		outcome, err := r.saveEntryGroups(ctx, update, request, groups)
+		if err != nil {
+			return outcome, err
+		}
+		r.detail.Phase = sharePhaseVerify
+		r.persist(update)
+		return outcome, nil
+	}
 	outcome, err := r.saver.SaveShareEntries(ctx, request)
 	if err != nil {
 		return outcome, err
@@ -208,6 +225,73 @@ func (r *shareRun) saveSelected(ctx context.Context, update task.UpdateFunc, ses
 	r.detail.Phase = sharePhaseVerify
 	r.persist(update)
 	return outcome, nil
+}
+
+// shareEntryGroups splits a selection by source folder, preserving order. A
+// provider save names one source parent, so entries from different folders need
+// one submission each.
+func shareEntryGroups(entries []drive.ShareEntry) [][]drive.ShareEntry {
+	order := make([]string, 0, len(entries))
+	grouped := make(map[string][]drive.ShareEntry, len(entries))
+	for _, entry := range entries {
+		if _, ok := grouped[entry.RootID]; !ok {
+			order = append(order, entry.RootID)
+		}
+		grouped[entry.RootID] = append(grouped[entry.RootID], entry)
+	}
+	groups := make([][]drive.ShareEntry, 0, len(order))
+	for _, root := range order {
+		groups = append(groups, grouped[root])
+	}
+	return groups
+}
+
+// saveEntryGroups saves each folder group in turn and merges the outcomes into
+// one result, since the caller verifies and reports a single selection.
+func (r *shareRun) saveEntryGroups(ctx context.Context, update task.UpdateFunc, base drive.ShareSaveRequest, groups [][]drive.ShareEntry) (drive.ShareSaveOutcome, error) {
+	merged := drive.ShareSaveOutcome{State: drive.SaveStateSucceeded}
+	for _, group := range groups {
+		request := base
+		request.Entries = group
+		request.Normalize()
+		outcome, err := r.saver.SaveShareEntries(ctx, request)
+		if err != nil {
+			return merged, err
+		}
+		if !outcome.Complete() {
+			outcome, err = r.pollSave(ctx, update, outcome.Handle, group)
+			if err != nil {
+				return merged, err
+			}
+		}
+		groupOutcome := reconcileShareOutcome(outcome, group)
+		merged.Items = append(merged.Items, groupOutcome.Items...)
+		merged.State = mergeShareSaveState(merged.State, groupOutcome.State)
+	}
+	merged.Progress = 1
+	r.recordOutcome(merged)
+	return merged, nil
+}
+
+// mergeShareSaveState folds one group's state into an aggregate, keeping the
+// most severe outcome.
+func mergeShareSaveState(current, next drive.SaveState) drive.SaveState {
+	severity := func(state drive.SaveState) int {
+		switch state {
+		case drive.SaveStateFailed:
+			return 3
+		case drive.SaveStatePartial:
+			return 2
+		case drive.SaveStateSucceeded:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if severity(next) > severity(current) {
+		return next
+	}
+	return current
 }
 
 // destinationEntry rebuilds the save destination. When the persisted entry

@@ -28,6 +28,9 @@ type fakeReceiveProvider struct {
 	policy drive.SharePolicy
 
 	entries []drive.ShareEntry
+	// tree, when non-nil, lists a folder's children by folder id instead of
+	// returning entries for every directory.
+	tree map[string][]drive.ShareEntry
 
 	openCalls int
 	lastLink  drive.ShareLink
@@ -141,6 +144,9 @@ func (p *fakeReceiveProvider) ListShareEntries(ctx context.Context, session driv
 	p.mu.Lock()
 	p.listCalls++
 	entries := append([]drive.ShareEntry(nil), p.entries...)
+	if p.tree != nil {
+		entries = append([]drive.ShareEntry(nil), p.tree[dir.ID]...)
+	}
 	listErr := p.listErr
 	p.mu.Unlock()
 	if listErr != nil {
@@ -603,6 +609,136 @@ func TestShareSaveSelection(t *testing.T) {
 	}
 	if provider.saveCalls[0].Entries[0].Name != "large.bin" {
 		t.Fatalf("selected %q, want large.bin", provider.saveCalls[0].Entries[0].Name)
+	}
+}
+
+// TestShareSaveLargestSelectsFilesInsideFolders pins the file-level meaning of
+// --select largest: a share whose root is one folder must save the largest
+// file, not the folder (which would copy the whole subtree).
+func TestShareSaveLargestSelectsFilesInsideFolders(t *testing.T) {
+	t.Parallel()
+
+	provider := newFakeReceiveProvider()
+	if err := provider.Seed(map[string]string{"dest/": ""}); err != nil {
+		t.Fatal(err)
+	}
+	provider.tree = map[string][]drive.ShareEntry{
+		"0": {{Entry: drive.Entry{ID: "show", Name: "show", IsDir: true}, Ticket: "d0", RootID: "0"}},
+		"show": {
+			{Entry: drive.Entry{ID: "e1", Name: "ep1.mkv", Size: 100, ParentID: "show"}, Ticket: "t1", RootID: "show"},
+			{Entry: drive.Entry{ID: "e2", Name: "ep2.mkv", Size: 900, ParentID: "show"}, Ticket: "t2", RootID: "show"},
+			{Entry: drive.Entry{ID: "e3", Name: "ep3.mkv", Size: 400, ParentID: "show"}, Ticket: "t3", RootID: "show"},
+		},
+	}
+	c := newReceiveCore(t, map[string]*fakeReceiveProvider{"fake": provider}, nil)
+
+	created := createShareSave(t, c, "https://fake.test/s/abc", "/fake/dest", task.OfflineSelection{
+		Mode: task.OfflineSelectionLargest, Largest: 1,
+	})
+	done := waitCoreTask(t, c, created.ID)
+	if done.State != task.StateSucceeded {
+		t.Fatalf("state = %s (%v)", done.State, done.Error)
+	}
+	if len(provider.saveCalls) != 1 {
+		t.Fatalf("save calls = %d, want 1", len(provider.saveCalls))
+	}
+	saved := provider.saveCalls[0].Entries
+	if len(saved) != 1 || saved[0].Name != "ep2.mkv" {
+		t.Fatalf("saved %+v, want only ep2.mkv", saved)
+	}
+}
+
+// TestShareSaveLargestSpansFolders saves files from two folders: each provider
+// save names one source folder, so the selection is submitted per group and the
+// outcomes are merged.
+func TestShareSaveLargestSpansFolders(t *testing.T) {
+	t.Parallel()
+
+	provider := newFakeReceiveProvider()
+	if err := provider.Seed(map[string]string{"dest/": ""}); err != nil {
+		t.Fatal(err)
+	}
+	provider.tree = map[string][]drive.ShareEntry{
+		"0": {
+			{Entry: drive.Entry{ID: "a", Name: "a", IsDir: true}, Ticket: "a", RootID: "0"},
+			{Entry: drive.Entry{ID: "b", Name: "b", IsDir: true}, Ticket: "b", RootID: "0"},
+		},
+		"a": {{Entry: drive.Entry{ID: "af", Name: "a-big.mkv", Size: 900, ParentID: "a"}, Ticket: "af", RootID: "a"}},
+		"b": {{Entry: drive.Entry{ID: "bf", Name: "b-big.mkv", Size: 800, ParentID: "b"}, Ticket: "bf", RootID: "b"}},
+	}
+	c := newReceiveCore(t, map[string]*fakeReceiveProvider{"fake": provider}, nil)
+
+	created := createShareSave(t, c, "https://fake.test/s/abc", "/fake/dest", task.OfflineSelection{
+		Mode: task.OfflineSelectionLargest, Largest: 2,
+	})
+	done := waitCoreTask(t, c, created.ID)
+	if done.State != task.StateSucceeded {
+		t.Fatalf("state = %s (%v)", done.State, done.Error)
+	}
+	if len(provider.saveCalls) != 2 {
+		t.Fatalf("save calls = %d, want 2 (one per folder)", len(provider.saveCalls))
+	}
+	if got := done.Tracking.Items; len(got) != 2 {
+		t.Fatalf("tracked items = %+v, want 2", got)
+	}
+}
+
+// TestShareSaveIncludeMatchesFilesInsideFolders makes --include behave like a
+// file-name selector even when the share root is a folder.
+func TestShareSaveIncludeMatchesFilesInsideFolders(t *testing.T) {
+	t.Parallel()
+
+	provider := newFakeReceiveProvider()
+	if err := provider.Seed(map[string]string{"dest/": ""}); err != nil {
+		t.Fatal(err)
+	}
+	provider.tree = map[string][]drive.ShareEntry{
+		"0": {{Entry: drive.Entry{ID: "show", Name: "show", IsDir: true}, Ticket: "d0", RootID: "0"}},
+		"show": {
+			{Entry: drive.Entry{ID: "e1", Name: "ep1.mkv", Size: 100, ParentID: "show"}, Ticket: "t1", RootID: "show"},
+			{Entry: drive.Entry{ID: "e2", Name: "notes.txt", Size: 10, ParentID: "show"}, Ticket: "t2", RootID: "show"},
+		},
+	}
+	c := newReceiveCore(t, map[string]*fakeReceiveProvider{"fake": provider}, nil)
+
+	created := createShareSave(t, c, "https://fake.test/s/abc", "/fake/dest", task.OfflineSelection{
+		Mode: task.OfflineSelectionInclude, Include: []string{"*.mkv"},
+	})
+	done := waitCoreTask(t, c, created.ID)
+	if done.State != task.StateSucceeded {
+		t.Fatalf("state = %s (%v)", done.State, done.Error)
+	}
+	saved := provider.saveCalls[0].Entries
+	if len(saved) != 1 || saved[0].Name != "ep1.mkv" {
+		t.Fatalf("saved %+v, want only ep1.mkv", saved)
+	}
+}
+
+// TestShareSaveIncludeNamingFolderKeepsItWhole: an include glob that matches a
+// folder still saves that folder rather than its individual files.
+func TestShareSaveIncludeNamingFolderKeepsItWhole(t *testing.T) {
+	t.Parallel()
+
+	provider := newFakeReceiveProvider()
+	if err := provider.Seed(map[string]string{"dest/": ""}); err != nil {
+		t.Fatal(err)
+	}
+	provider.tree = map[string][]drive.ShareEntry{
+		"0":    {{Entry: drive.Entry{ID: "show", Name: "show", IsDir: true}, Ticket: "d0", RootID: "0"}},
+		"show": {{Entry: drive.Entry{ID: "e1", Name: "ep1.mkv", Size: 100, ParentID: "show"}, Ticket: "t1", RootID: "show"}},
+	}
+	c := newReceiveCore(t, map[string]*fakeReceiveProvider{"fake": provider}, nil)
+
+	created := createShareSave(t, c, "https://fake.test/s/abc", "/fake/dest", task.OfflineSelection{
+		Mode: task.OfflineSelectionInclude, Include: []string{"show"},
+	})
+	done := waitCoreTask(t, c, created.ID)
+	if done.State != task.StateSucceeded {
+		t.Fatalf("state = %s (%v)", done.State, done.Error)
+	}
+	saved := provider.saveCalls[0].Entries
+	if len(saved) != 1 || !saved[0].IsDir || saved[0].Name != "show" {
+		t.Fatalf("saved %+v, want the whole show folder", saved)
 	}
 }
 

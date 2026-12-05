@@ -5,3 +5,6 @@
 *.md
 docs/
 *.toml
+
+# local Go build cache (several GB) must not enter the build context
+.gocache/

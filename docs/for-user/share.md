@@ -88,7 +88,7 @@ qrypt receive inspect https://pan.quark.cn/s/73ac68e19b29 --dir 1234
 
 ```sh
 qrypt receive save https://pan.quark.cn/s/b8967776e456 --to /quark-download/inbox --mkdir
-qrypt receive save https://pan.quark.cn/s/xxxx --mount quark-download --select largest:2
+qrypt receive save https://pan.quark.cn/s/xxxx --mount quark-download --select largest:2   # 只转存最大的 2 个文件
 ```
 
 - 转存是**provider 侧复制**，字节不经过本机。
@@ -137,6 +137,8 @@ printf 'abcd\n' | qrypt receive inspect https://pan.quark.cn/s/73ac68e19b29 --pa
 ### 选择文件
 
 `--select all`（默认）、`--select largest[:N]`、`--include`/`--exclude` 文件名 glob；`--select` 不能与 `--include`/`--exclude` 同时使用。provider 的策略没有声明选择支持时，除 `all` 外的选择会在创建任务前被拒绝。
+
+`largest[:N]` 数的是**文件**：分享根下的文件夹会先展开成它里面的文件再按大小排序，所以「根目录只有一个文件夹」的分享也能只取最大的那个文件，而不是把整个文件夹转存下来。展开有上限（6 层、400 个文件夹、5000 个文件），超过时任务直接报 `share: selection needs more entries than the expansion limit`，改用 `--include` 或 `--select all` 即可。
 
 ## 任务
 

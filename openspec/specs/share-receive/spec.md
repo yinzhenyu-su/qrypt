@@ -125,12 +125,14 @@ wrong passcode MUST report `share_passcode_wrong`. Neither error may expose prov
 
 A receive MUST apply the same selection surface as offline work — `all` (default), `largest[:N]`,
 and include/exclude globs — before any provider save or transfer. A provider without selection
-support MUST reject a selector other than `all` before creating a task.
+support MUST reject a selector other than `all` before creating a task. `largest[:N]` counts files:
+folders are expanded into the files they contain before ranking, so a share whose root is a single
+folder still selects individual files instead of copying that folder's whole subtree.
 
 #### Scenario: Largest selection
 
 - **WHEN** a user saves with `--select largest:2`
-- **THEN** exactly the two largest selected entries are saved
+- **THEN** exactly the two largest files are saved, counting files inside folders
 
 #### Scenario: Unsupported selection
 
