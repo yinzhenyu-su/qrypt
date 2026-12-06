@@ -922,7 +922,16 @@ func (c *Store) FlushReadCache() error {
 }
 func (c *Store) ClearReadCache() error {
 	if !c.enabled() {
-		return nil
+		// A disabled store has no in-memory index, but a mount that cached
+		// reads before max_size was set to 0 can still carry batches from
+		// that period. Clearing is an explicit request to reclaim them, so
+		// remove the directory even without a loaded index. Opening a
+		// disabled store leaves those files alone: re-enabling the cache
+		// should still find them.
+		if err := os.RemoveAll(c.dir); err != nil {
+			return err
+		}
+		return os.MkdirAll(c.dir, 0o755)
 	}
 	c.cacheWriteWGMu.Lock()
 	defer c.cacheWriteWGMu.Unlock()
