@@ -389,3 +389,49 @@ func TestSizeMapping(t *testing.T) {
 		}
 	}
 }
+
+// TestRcloneCipher_DecryptSegmentStripsConflictSuffix covers cloud drives that
+// rename an existing encrypted name by appending " (2)": the suffix rides on
+// the encrypted segment, so decrypt retries after stripping it.
+func TestRcloneCipher_DecryptSegmentStripsConflictSuffix(t *testing.T) {
+	t.Parallel()
+
+	for _, enc := range []string{"base32", "base64"} {
+		c, err := NewRcloneCipher("password", "", enc)
+		if err != nil {
+			t.Fatalf("[%s] NewRcloneCipher: %v", enc, err)
+		}
+		for _, plain := range []string{"movie (2016)", "abc", "电影 1080P (2016)"} {
+			encrypted := c.EncryptSegment(plain)
+			got, err := c.DecryptSegment(encrypted + " (1)")
+			if err != nil {
+				t.Fatalf("[%s] decrypt %q with conflict suffix: %v", enc, plain, err)
+			}
+			if got != plain {
+				t.Fatalf("[%s] decrypt with conflict suffix = %q, want %q", enc, got, plain)
+			}
+		}
+	}
+}
+
+// TestRcloneCipher_ObfuscateKeepsParenthesizedPlainName: obfuscation is close
+// to an identity transform, so a plain name ending in " (2016)" must not be
+// mistaken for a cloud conflict suffix.
+func TestRcloneCipher_ObfuscateKeepsParenthesizedPlainName(t *testing.T) {
+	t.Parallel()
+
+	c, err := NewRcloneCipher("password", "", "base32", "obfuscate")
+	if err != nil {
+		t.Fatalf("NewRcloneCipher: %v", err)
+	}
+	for _, plain := range []string{"movie (2016)", "电影 1080P (2016)"} {
+		encrypted := c.EncryptSegment(plain)
+		got, err := c.DecryptSegment(encrypted)
+		if err != nil {
+			t.Fatalf("decrypt %q: %v", plain, err)
+		}
+		if got != plain {
+			t.Fatalf("decrypt %q = %q, want the real name preserved", plain, got)
+		}
+	}
+}

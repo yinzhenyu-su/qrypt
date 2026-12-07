@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
+	"github.com/yinzhenyu/qrypt/pkg/logging"
 	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
 )
 
@@ -43,7 +44,17 @@ func (r Resolve) CommitResolvedChildren(parentPath, name string, entries []drive
 	parentPath = vfstypes.CleanVirtualPath(parentPath)
 	var found drive.Entry
 	var foundOK bool
+	seen := make(map[string]struct{}, len(entries))
 	for _, child := range entries {
+		if _, duplicate := seen[child.Name]; duplicate {
+			// A backend listing must be unique per name; if a provider (or a
+			// name-decoding layer) returns two entries under the same name, keep
+			// the first so resolve/stat/list stay deterministic instead of
+			// depending on the provider's ordering.
+			logging.L.Warnf("[VFS] duplicate child name %q in %q (id %q); keeping the first occurrence", child.Name, parentPath, child.ID)
+			continue
+		}
+		seen[child.Name] = struct{}{}
 		childPath := vfstypes.JoinVirtualPath(parentPath, child.Name)
 		r.view.mu.RLock()
 		child = NewRuntime(r.view).ApplyLocalModTimeLocked(childPath, child)

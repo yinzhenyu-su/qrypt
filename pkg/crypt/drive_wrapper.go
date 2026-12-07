@@ -182,14 +182,64 @@ func (d *Driver) ForeignEntries(ctx context.Context, parentID string) ([]drive.F
 	if err != nil {
 		return nil, err
 	}
+	candidates, foreign := d.decryptListEntries(entries)
+	canonical := d.selectCanonicalCandidates(candidates)
+	kept := make(map[string]struct{}, len(canonical))
+	for _, candidate := range canonical {
+		kept[candidate.rawName] = struct{}{}
+	}
+	for _, candidate := range candidates {
+		if _, ok := kept[candidate.rawName]; ok {
+			continue
+		}
+		foreign = append(foreign, drive.ForeignEntry{
+			ID:         candidate.entry.ID,
+			ParentID:   candidate.entry.ParentID,
+			RemoteName: candidate.rawName,
+			IsDir:      candidate.entry.IsDir,
+			Size:       candidate.entry.Size,
+			Reason:     "duplicate_plain_name",
+		})
+	}
+	return foreign, nil
+}
+
+func (d *Driver) List(ctx context.Context, parentID string) ([]drive.Entry, error) {
+	entries, err := d.raw.List(ctx, parentID)
+	if err != nil {
+		return nil, err
+	}
+	candidates, _ := d.decryptListEntries(entries)
+	selected := d.selectCanonicalCandidates(candidates)
+	out := make([]drive.Entry, 0, len(selected))
+	for _, candidate := range selected {
+		out = append(out, candidate.entry)
+	}
+	return out, nil
+}
+
+// cryptListCandidate is one backend object whose stored name decoded to a
+// plain name; rawName is the name as stored by the provider.
+type cryptListCandidate struct {
+	entry   drive.Entry
+	rawName string
+}
+
+// decryptListEntries decodes backend names into candidates and collects the
+// objects whose names cannot be decoded (or decode to invalid plain names).
+func (d *Driver) decryptListEntries(entries []drive.Entry) ([]cryptListCandidate, []drive.ForeignEntry) {
+	candidates := make([]cryptListCandidate, 0, len(entries))
 	foreign := make([]drive.ForeignEntry, 0)
-	for _, entry := range entries {
-		name, err := d.cp.DecryptSegment(entry.Name)
+	for i := range entries {
+		entry := entries[i]
+		rawName := entry.Name
+		entry.Extra = drive.EntryExtraWrapper{RemoteName: rawName, Raw: entry.Extra}
+		name, err := d.cp.DecryptSegment(rawName)
 		if err != nil {
 			foreign = append(foreign, drive.ForeignEntry{
 				ID:         entry.ID,
 				ParentID:   entry.ParentID,
-				RemoteName: entry.Name,
+				RemoteName: rawName,
 				IsDir:      entry.IsDir,
 				Size:       entry.Size,
 				Reason:     "filename_decrypt_failed",
@@ -200,28 +250,11 @@ func (d *Driver) ForeignEntries(ctx context.Context, parentID string) ([]drive.F
 			foreign = append(foreign, drive.ForeignEntry{
 				ID:         entry.ID,
 				ParentID:   entry.ParentID,
-				RemoteName: entry.Name,
+				RemoteName: rawName,
 				IsDir:      entry.IsDir,
 				Size:       entry.Size,
 				Reason:     "invalid_plain_filename",
 			})
-		}
-	}
-	return foreign, nil
-}
-
-func (d *Driver) List(ctx context.Context, parentID string) ([]drive.Entry, error) {
-	entries, err := d.raw.List(ctx, parentID)
-	if err != nil {
-		return nil, err
-	}
-	out := entries[:0]
-	for i := range entries {
-		entry := entries[i]
-		rawName := entry.Name
-		entry.Extra = drive.EntryExtraWrapper{RemoteName: rawName, Raw: entry.Extra}
-		name, err := d.cp.DecryptSegment(entry.Name)
-		if err != nil || !validPlainName(name) {
 			continue
 		}
 		entry.Name = strings.TrimSpace(name)
@@ -230,9 +263,59 @@ func (d *Driver) List(ctx context.Context, parentID string) ([]drive.Entry, erro
 				entry.Size = size
 			}
 		}
-		out = append(out, entry)
+		candidates = append(candidates, cryptListCandidate{entry: entry, rawName: rawName})
 	}
-	return out, nil
+	return candidates, foreign
+}
+
+// selectCanonicalCandidates keeps one entry per plain name, in first-listing
+// order. Two stored ciphertexts can decode to the same plain name: the exact
+// one (stored name equals the deterministic encryption of the plain name) and
+// cloud-renamed ones whose conflict suffix was stripped before decoding. Picking
+// a canonical by a fixed rule - exact match first, then newest UpdatedAt, then
+// raw-name order - makes resolve/list/stat deterministic; the losers stay
+// reachable through ForeignEntries instead of appearing as duplicate nameless
+// entries in the view.
+func (d *Driver) selectCanonicalCandidates(candidates []cryptListCandidate) []cryptListCandidate {
+	groups := make(map[string][]cryptListCandidate, len(candidates))
+	order := make([]string, 0, len(candidates))
+	for _, candidate := range candidates {
+		name := candidate.entry.Name
+		if _, ok := groups[name]; !ok {
+			order = append(order, name)
+		}
+		groups[name] = append(groups[name], candidate)
+	}
+	selected := make([]cryptListCandidate, 0, len(order))
+	for _, name := range order {
+		selected = append(selected, d.canonicalCandidate(name, groups[name]))
+	}
+	return selected
+}
+
+func (d *Driver) canonicalCandidate(plain string, group []cryptListCandidate) cryptListCandidate {
+	exact := d.cp.EncryptSegment(plain)
+	best := group[0]
+	for _, candidate := range group[1:] {
+		candidateExact := candidate.rawName == exact
+		bestExact := best.rawName == exact
+		if candidateExact != bestExact {
+			if candidateExact {
+				best = candidate
+			}
+			continue
+		}
+		if !candidate.entry.UpdatedAt.Equal(best.entry.UpdatedAt) {
+			if candidate.entry.UpdatedAt.After(best.entry.UpdatedAt) {
+				best = candidate
+			}
+			continue
+		}
+		if candidate.rawName < best.rawName {
+			best = candidate
+		}
+	}
+	return best
 }
 
 func validPlainName(name string) bool {
@@ -411,6 +494,14 @@ func (d *Driver) Rename(ctx context.Context, entry drive.Entry, newName string) 
 	if err != nil {
 		return renamed, err
 	}
+	if renamed.Name != "" && renamed.Name != encName {
+		cleanupErr := d.rollbackProviderRename(ctx, renamed)
+		message := fmt.Sprintf("crypt: provider stored the rename as %q instead of the requested %q", renamed.Name, encName)
+		if cleanupErr != nil && !errors.Is(cleanupErr, drive.ErrNotFound) {
+			message += fmt.Sprintf("; cleanup failed: %v", cleanupErr)
+		}
+		return drive.Entry{}, fmt.Errorf("%w: %s", drive.ErrConflict, message)
+	}
 	renamed.Extra = drive.EntryExtraWrapper{RemoteName: encName, Raw: renamed.Extra}
 	renamed.Name = newName
 	return renamed, nil
@@ -459,13 +550,40 @@ func (d *Driver) PutSource(ctx context.Context, req drive.UploadRequest) (drive.
 	rawReq.Name = encName
 	rawReq.Source = encSource
 	entry, err := d.raw.PutSource(ctx, rawReq)
-	if err == nil {
-		d.nonceCache.Store(entry.ID, nonce)
-		entry.Extra = drive.EntryExtraWrapper{RemoteName: encName, Raw: entry.Extra}
-		entry.Name = req.Name
-		entry.Size = source.Size()
+	if err != nil {
+		return entry, err
 	}
-	return entry, err
+	if entry.Name != "" && entry.Name != encName {
+		// The provider renamed the stored object on conflict (for example
+		// Quark stores "ciphertext (1)"). Accepting it would record a logical
+		// name the backend does not use and a later list would surface a
+		// duplicate plaintext name. Roll the object back and report a
+		// conflict so the upload retries through the replacement path
+		// (temporary upload name + verified rename) instead of diverging.
+		cleanupErr := d.rollbackProviderRename(ctx, entry)
+		message := fmt.Sprintf("crypt: provider stored %q instead of the requested %q", entry.Name, encName)
+		if cleanupErr != nil && !errors.Is(cleanupErr, drive.ErrNotFound) {
+			message += fmt.Sprintf("; cleanup failed: %v", cleanupErr)
+		}
+		return drive.Entry{}, fmt.Errorf("%w: %s", drive.ErrConflict, message)
+	}
+	d.nonceCache.Store(entry.ID, nonce)
+	entry.Extra = drive.EntryExtraWrapper{RemoteName: encName, Raw: entry.Extra}
+	entry.Name = req.Name
+	entry.Size = source.Size()
+	return entry, nil
+}
+
+// rollbackProviderRename removes an object the provider stored under a name we
+// did not ask for. A failure only means a stray object remains visible to a
+// later list; the caller still reports the conflict so no caller records the
+// wrong name, and the removal is never retried blindly because the object may
+// belong to another client.
+func (d *Driver) rollbackProviderRename(ctx context.Context, entry drive.Entry) error {
+	if entry.ID == "" {
+		return nil
+	}
+	return d.raw.Remove(context.WithoutCancel(ctx), entry)
 }
 
 func (d *Driver) RequiredUploadHashes() []drive.HashAlgorithm {

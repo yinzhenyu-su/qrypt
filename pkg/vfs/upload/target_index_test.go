@@ -12,17 +12,18 @@ import (
 )
 
 type targetIndexRemote struct {
-	mu          sync.Mutex
-	listCalls   int
-	entries     []drive.Entry
-	listErr     error
-	putErr      error
-	removeErr   error
-	renameErr   error
-	removed     []string
-	listStarted chan struct{}
-	listRelease chan struct{}
-	startOnce   sync.Once
+	mu              sync.Mutex
+	listCalls       int
+	entries         []drive.Entry
+	listErr         error
+	putErr          error
+	putNameOverride string
+	removeErr       error
+	renameErr       error
+	removed         []string
+	listStarted     chan struct{}
+	listRelease     chan struct{}
+	startOnce       sync.Once
 }
 
 func (r *targetIndexRemote) CanWrite() bool { return true }
@@ -54,7 +55,11 @@ func (r *targetIndexRemote) PutSource(_ context.Context, req drive.UploadRequest
 	if req.Source != nil {
 		size = req.Source.Size()
 	}
-	return drive.Entry{ID: "uploaded-" + req.Name, ParentID: req.ParentID, Name: req.Name, Size: size}, nil
+	name := req.Name
+	if r.putNameOverride != "" {
+		name = r.putNameOverride
+	}
+	return drive.Entry{ID: "uploaded-" + req.Name, ParentID: req.ParentID, Name: name, Size: size}, nil
 }
 
 func (r *targetIndexRemote) Remove(_ context.Context, entry drive.Entry) error {

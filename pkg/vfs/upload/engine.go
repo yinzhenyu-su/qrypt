@@ -2,6 +2,7 @@ package upload
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
@@ -168,6 +169,19 @@ func (e *Engine) Execute(ctx context.Context, pending PendingUpload) error {
 			e.recordFailureUnlessCanceled(ctx, pending, err)
 			return err
 		}
+	}
+	if entry.Name != "" && entry.Name != uploadName {
+		// The provider stored the object under a different name than requested
+		// (for example a conflict suffix appended after our pre-flight listing).
+		// Publishing it would map the view to a name the backend does not use and
+		// a later list would expose a duplicate/renamed entry. Roll the object back
+		// and report a conflict so the retry re-prepares (and replaces) the name.
+		logging.L.Warnf("[VFS] upload stored under a provider-adjusted name op_id=%q path=%q requested=%q stored=%q id=%q", pending.FID, pending.Path, uploadName, entry.Name, entry.ID)
+		e.rollbackUploadedEntry(ctx, pending, entry)
+		mismatchErr := fmt.Errorf("%w: vfs: upload was stored as %q instead of %q; the target name changed during upload", drive.ErrConflict, entry.Name, uploadName)
+		finishErr = mismatchErr.Error()
+		e.recordFailureUnlessCanceled(ctx, pending, mismatchErr)
+		return mismatchErr
 	}
 	if err := validateUploadedEntry(entry, uploadName, pending.Size); err != nil {
 		finishErr = err.Error()

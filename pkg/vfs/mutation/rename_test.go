@@ -34,6 +34,7 @@ type renameFixture struct {
 
 	renamerErr   error
 	renamerEntry drive.Entry
+	renameArgs   [][2]string
 
 	// order records each coordinator call for precedence assertions.
 	order       []string
@@ -90,8 +91,9 @@ func (f *renameFixture) CommitRemoteRename(oldPath, newPath string, entry drive.
 	f.order = append(f.order, "commit")
 }
 
-func (f *renameFixture) RenameMove(_ context.Context, entry drive.Entry, _, _ string) (drive.Entry, error) {
+func (f *renameFixture) RenameMove(_ context.Context, entry drive.Entry, parentID, name string) (drive.Entry, error) {
 	f.order = append(f.order, "renamemove")
+	f.renameArgs = append(f.renameArgs, [2]string{parentID, name})
 	if f.renamerErr != nil {
 		// Mirror the real RemoteRenamer: on a PartialError the entry is
 		// returned in its intermediate state (new name, old parent).
@@ -405,5 +407,27 @@ func TestCoordinatorRenameSuccessOrder(t *testing.T) {
 		if fx.order[i] != want[i] {
 			t.Fatalf("order[%d] = %q, want %q (full order %v)", i, fx.order[i], want[i], fx.order)
 		}
+	}
+}
+
+// TestCoordinatorRenameRollsBackProviderAdjustedName: when the backend stores
+// the rename under a different name (a conflict suffix appended after the
+// destination name appeared), the coordinator moves it back and reports a
+// conflict instead of committing a view path whose name does not match.
+func TestCoordinatorRenameRollsBackProviderAdjustedName(t *testing.T) {
+	f := newRenameFixture()
+	f.renamerEntry = drive.Entry{ID: "id-a", ParentID: "parent-b", Name: "b.txt (1)", Size: 7}
+	err := f.coordinator().Rename(context.Background(), "/a.txt", "/b.txt")
+	if !errors.Is(err, drive.ErrConflict) {
+		t.Fatalf("Rename error = %v, want drive.ErrConflict", err)
+	}
+	if len(f.commits) != 0 {
+		t.Fatalf("commits = %v, want none after a mismatched rename", f.commits)
+	}
+	if len(f.renameArgs) != 2 {
+		t.Fatalf("RenameMove calls = %d, want the forward and rollback renames", len(f.renameArgs))
+	}
+	if f.renameArgs[1][0] != "parent-a" || f.renameArgs[1][1] != "a.txt" {
+		t.Fatalf("rollback rename = %v, want parent-a/a.txt", f.renameArgs[1])
 	}
 }

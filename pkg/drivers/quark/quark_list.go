@@ -141,6 +141,13 @@ func (d *Driver) Rename(ctx context.Context, entry drive.Entry, newName string) 
 		return drive.Entry{}, err
 	}
 	entry.Name = newName
+	// The provider may have adjusted the name on conflict (suffix like " (1)").
+	// Report the stored name so callers never record a name the backend does
+	// not use; the view rolls the rename back when the name changed underneath.
+	if stored := d.resolveStoredName(ctx, d.resolve(entry.ParentID), entry.ID, newName); stored != newName {
+		logging.L.InfofEvery("quark.rename_renamed", time.Second, "[QUARK] provider stored the rename under a different name parent=%q requested=%q stored=%q fid=%q", entry.ParentID, newName, stored, entry.ID)
+		entry.Name = stored
+	}
 	return entry, nil
 }
 

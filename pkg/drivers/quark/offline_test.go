@@ -642,10 +642,10 @@ func TestOfflineDownloadIgnoresSameNameStaleFolder(t *testing.T) {
 	if _, ok := paths["stale-mp4"]; ok {
 		t.Fatalf("stale file was published as this task's output: %+v", obs.Files)
 	}
-	// Quark strips the " (1)" conflict suffix from listed names, so both
-	// folders are visible as "Sintel": only the provider ID tells them apart.
-	if got := paths["fresh-mp4"]; got != "Sintel/Sintel.mp4" {
-		t.Fatalf("fresh path = %q, want Sintel/Sintel.mp4", got)
+	// Both folders are listed under their real cloud names, so the " (1)"
+	// suffix stays: only the provider ID tells the two apart.
+	if got := paths["fresh-mp4"]; got != "Sintel (1)/Sintel.mp4" {
+		t.Fatalf("fresh path = %q, want Sintel (1)/Sintel.mp4", got)
 	}
 }
 

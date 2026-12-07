@@ -911,3 +911,62 @@ func TestDriverPutSourceContentDedupRequiresSHA256Metadata(t *testing.T) {
 		t.Fatal("raw uploader should not be called when SHA-256 metadata is missing")
 	}
 }
+
+// TestDriverListCollapsesDuplicatePlainNames pins the canonical rule for two
+// stored ciphertexts that decode to one plain name: the exact encryption wins
+// over a cloud-renamed variant, and the loser is exposed as a foreign entry
+// instead of surfacing as a second nameless duplicate in the view.
+func TestDriverListCollapsesDuplicatePlainNames(t *testing.T) {
+	cp, err := NewRcloneCipher("password", "salt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	exact := cp.EncryptSegment("dup.txt")
+	raw := &recordingRawDriver{entries: []drive.Entry{
+		{ID: "canonical", ParentID: "parent", Name: exact, Size: 4, UpdatedAt: base},
+		{ID: "renamed", ParentID: "parent", Name: exact + " (1)", Size: 4, UpdatedAt: base.Add(time.Hour)},
+	}}
+	driver := NewDriver(raw, cp, DriverOptions{})
+
+	entries, err := driver.List(context.Background(), "parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].ID != "canonical" || entries[0].Name != "dup.txt" {
+		t.Fatalf("List = %+v, want the exact-stored canonical entry", entries)
+	}
+
+	foreign, err := driver.ForeignEntries(context.Background(), "parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(foreign) != 1 || foreign[0].ID != "renamed" || foreign[0].Reason != "duplicate_plain_name" {
+		t.Fatalf("ForeignEntries = %+v, want the renamed object reported", foreign)
+	}
+}
+
+// TestDriverListPrefersNewestRenamedVariant: without an exact-stored object the
+// newest cloud rename wins, making the choice deterministic among suffixed
+// variants.
+func TestDriverListPrefersNewestRenamedVariant(t *testing.T) {
+	cp, err := NewRcloneCipher("password", "salt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	exact := cp.EncryptSegment("dup.txt")
+	raw := &recordingRawDriver{entries: []drive.Entry{
+		{ID: "older", ParentID: "parent", Name: exact + " (1)", Size: 4, UpdatedAt: base},
+		{ID: "newer", ParentID: "parent", Name: exact + " (2)", Size: 4, UpdatedAt: base.Add(time.Hour)},
+	}}
+	driver := NewDriver(raw, cp, DriverOptions{})
+
+	entries, err := driver.List(context.Background(), "parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].ID != "newer" {
+		t.Fatalf("List = %+v, want the newest renamed variant", entries)
+	}
+}

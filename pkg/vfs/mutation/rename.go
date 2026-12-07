@@ -127,6 +127,9 @@ func (c *Coordinator) Rename(ctx context.Context, oldPath, newPath string) error
 		}
 		return err
 	}
+	if renamed.Name != "" && renamed.Name != pathpkg.Base(newPath) {
+		return c.rollbackMismatchedRename(ctx, oldPath, entry, renamed, pathpkg.Base(newPath))
+	}
 	c.view.CommitRemoteRename(oldPath, newPath, renamed)
 	if renamed.IsDir {
 		// Pending uploads written inside the directory before it was renamed
@@ -159,6 +162,27 @@ func (c *Coordinator) renamePendingWithRemote(ctx context.Context, oldPath, newP
 		}
 		return err
 	}
+	if renamed.Name != "" && renamed.Name != pathpkg.Base(newPath) {
+		return c.rollbackMismatchedRename(ctx, oldPath, remoteEntry, renamed, pathpkg.Base(newPath))
+	}
 	c.view.CommitRemoteRename(oldPath, newPath, renamed)
 	return c.pending.RenamePending(ctx, oldPath, newPath, parentID, name)
+}
+
+// rollbackMismatchedRename undoes a backend rename that stored the object under
+// a different name than requested (for example a conflict suffix appended after
+// the destination name appeared). Publishing it would leave a view path whose
+// entry name does not match the path, and a later listing would surface a
+// duplicate. The rename is moved back to the original parent and name; the
+// caller reports a conflict so the operation can be retried deliberately.
+func (c *Coordinator) rollbackMismatchedRename(ctx context.Context, oldPath string, original, renamed drive.Entry, requested string) error {
+	conflict := fmt.Errorf("%w: vfs: rename was stored as %q instead of %q; the target name changed during the rename", drive.ErrConflict, renamed.Name, requested)
+	oldName := pathpkg.Base(oldPath)
+	if original.ParentID == "" || oldName == "" || oldName == "/" {
+		return conflict
+	}
+	if _, err := c.renamer.RenameMove(context.WithoutCancel(ctx), renamed, original.ParentID, oldName); err != nil {
+		return errors.Join(conflict, fmt.Errorf("vfs: rename rollback failed: %w", err))
+	}
+	return conflict
 }

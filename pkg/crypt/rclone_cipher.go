@@ -16,6 +16,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -38,6 +39,12 @@ const (
 var defaultSalt = []byte{0xA8, 0x0D, 0xF4, 0x3A, 0x8F, 0xBD, 0x03, 0x08, 0xA7, 0xCA, 0xB8, 0x3E, 0x58, 0x1F, 0x86, 0xB1}
 var rcloneBase32 = base32.HexEncoding.WithPadding(base32.NoPadding)
 var rcloneBase64 = base64.URLEncoding.WithPadding(base64.NoPadding)
+
+// conflictSuffixRe matches the auto-rename suffixes cloud drives append when a
+// stored name already exists, e.g. " (2)" or " (10)". The suffix is attached
+// to the encrypted name, so it is stripped before decrypting, never after: a
+// plaintext name that happens to end in " (2016)" is a real name and must stay.
+var conflictSuffixRe = regexp.MustCompile(`^(.*?)\s*\(\d+\)$`)
 
 const obfuscQuoteRune = '!'
 
@@ -247,10 +254,37 @@ func (c *RcloneCipher) DecryptSegment(encrypted string) (string, error) {
 	case "off":
 		return encrypted, nil
 	case "obfuscate":
-		return c.deobfuscateSegment(encrypted)
+		// Obfuscation is close to an identity transform, so a real plain name
+		// ending in " (2016)" and a cloud-appended " (1)" suffix are
+		// indistinguishable. Prefer the real name; only retry stripped when
+		// obfuscation itself fails to decode (e.g. the numeric prefix moved).
+		plain, err := c.deobfuscateSegment(encrypted)
+		if err == nil {
+			return plain, nil
+		}
+		cleaned := stripConflictSuffix(encrypted)
+		if cleaned != encrypted {
+			return c.deobfuscateSegment(cleaned)
+		}
+		return "", err
 	default:
-		return c.decryptSegmentStandard(encrypted)
+		plain, err := c.decryptSegmentStandard(encrypted)
+		if err == nil {
+			return plain, nil
+		}
+		cleaned := stripConflictSuffix(encrypted)
+		if cleaned != encrypted {
+			return c.decryptSegmentStandard(cleaned)
+		}
+		return "", err
 	}
+}
+
+func stripConflictSuffix(name string) string {
+	if m := conflictSuffixRe.FindStringSubmatch(name); len(m) == 2 {
+		return m[1]
+	}
+	return name
 }
 
 func (c *RcloneCipher) decryptSegmentStandard(encrypted string) (string, error) {

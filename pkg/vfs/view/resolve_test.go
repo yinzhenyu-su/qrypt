@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/drive"
 	"github.com/yinzhenyu/qrypt/pkg/vfs/vfstypes"
@@ -100,5 +101,27 @@ func TestResolveWithRuntimeRefusesUnavailable(t *testing.T) {
 	)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+}
+
+// TestCommitResolvedChildrenKeepsFirstDuplicateName pins the defense against a
+// listing that reports two entries under the same name (for example two
+// ciphertexts that decrypt to one plaintext name): the view must stay
+// deterministic instead of letting map insertion order pick the winner.
+func TestCommitResolvedChildrenKeepsFirstDuplicateName(t *testing.T) {
+	overlay, _ := NewOverlayDelayedDeleteState()
+	view := NewView("root", time.Now(), overlay)
+	resolve := NewResolve(view, overlay)
+	entries := []drive.Entry{
+		{ID: "first", ParentID: "parent", Name: "dup.txt", Size: 1},
+		{ID: "second", ParentID: "parent", Name: "dup.txt", Size: 2},
+	}
+	found, ok := resolve.CommitResolvedChildren("/dir", "dup.txt", entries)
+	if !ok || found.ID != "first" {
+		t.Fatalf("resolved = %+v ok=%v, want the first duplicate", found, ok)
+	}
+	cached, ok := view.CachedEntry("/dir/dup.txt")
+	if !ok || cached.ID != "first" {
+		t.Fatalf("cached = %+v ok=%v, want the first duplicate", cached, ok)
 	}
 }
