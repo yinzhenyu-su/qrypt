@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yinzhenyu/qrypt/pkg/util"
@@ -130,8 +131,14 @@ type OperationHandle struct {
 // standalone file so a corrupt record can be quarantined without losing the
 // rest of the store.
 type OperationHandleStore struct {
-	dir      string
-	now      func() time.Time
+	dir string
+	now func() time.Time
+
+	// mu serializes record I/O. On Windows a read that overlaps a
+	// replace-rename of the same file fails with a sharing violation, so a
+	// hot waiter polling Load while the watcher Updates must not race the
+	// rename.
+	mu       sync.Mutex
 	warnings []string
 }
 
@@ -161,6 +168,8 @@ func (s *OperationHandleStore) Dir() string { return s.dir }
 // Warnings reports records that were quarantined while loading. The store
 // keeps serving; callers surface these through status or logs.
 func (s *OperationHandleStore) Warnings() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	out := make([]string, len(s.warnings))
 	copy(out, s.warnings)
 	return out
@@ -168,6 +177,13 @@ func (s *OperationHandleStore) Warnings() []string {
 
 // Load reads the handle for id. A missing handle returns (nil, nil).
 func (s *OperationHandleStore) Load(id string) (*OperationHandle, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load(id)
+}
+
+// load is Load without the store lock; callers already hold s.mu.
+func (s *OperationHandleStore) load(id string) (*OperationHandle, error) {
 	if !operationIDPattern.MatchString(id) {
 		return nil, fmt.Errorf("control: invalid operation id %q", id)
 	}
@@ -203,13 +219,15 @@ func decodeOperationHandle(data []byte, id string) (*OperationHandle, error) {
 // different fingerprint is a conflict. The caller persists the request before
 // execution starts.
 func (s *OperationHandleStore) CreateOrLoad(id, fingerprint string, build func() (OperationHandle, error)) (*OperationHandle, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !operationIDPattern.MatchString(id) {
 		return nil, false, fmt.Errorf("control: invalid operation id %q", id)
 	}
 	if strings.TrimSpace(fingerprint) == "" {
 		return nil, false, errors.New("control: operation fingerprint is empty")
 	}
-	existing, err := s.Load(id)
+	existing, err := s.load(id)
 	if err != nil {
 		return nil, false, err
 	}
@@ -236,7 +254,7 @@ func (s *OperationHandleStore) CreateOrLoad(id, fingerprint string, build func()
 	handle.Revision = 1
 	handle.CreatedAt = now
 	handle.UpdatedAt = now
-	if err := s.write(&handle); err != nil {
+	if err := s.writeLocked(&handle); err != nil {
 		return nil, false, err
 	}
 	return &handle, false, nil
@@ -245,6 +263,8 @@ func (s *OperationHandleStore) CreateOrLoad(id, fingerprint string, build func()
 // Update persists a changed handle and bumps its revision. Callers mutate a
 // snapshot; the revision is the event sequence clients resume from.
 func (s *OperationHandleStore) Update(handle *OperationHandle) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if handle == nil {
 		return errors.New("control: nil operation handle")
 	}
@@ -262,13 +282,15 @@ func (s *OperationHandleStore) Update(handle *OperationHandle) error {
 			handle.FinishedAt = &finished
 		}
 	}
-	return s.write(handle)
+	return s.writeLocked(handle)
 }
 
 // List returns handles matching filter, newest first. A nil filter matches
 // every handle.
 func (s *OperationHandleStore) List(filter func(*OperationHandle) bool) ([]*OperationHandle, error) {
-	handles, err := s.loadAll()
+	s.mu.Lock()
+	handles, err := s.loadAllLocked()
+	s.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +317,9 @@ func (s *OperationHandleStore) Pending() ([]*OperationHandle, error) {
 // Cleanup prunes terminal handles past retention and beyond the terminal count
 // cap. Non-terminal and interrupted handles are never pruned.
 func (s *OperationHandleStore) Cleanup() error {
-	handles, err := s.loadAll()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	handles, err := s.loadAllLocked()
 	if err != nil {
 		return err
 	}
@@ -326,7 +350,7 @@ func (s *OperationHandleStore) Cleanup() error {
 	return nil
 }
 
-func (s *OperationHandleStore) loadAll() ([]*OperationHandle, error) {
+func (s *OperationHandleStore) loadAllLocked() ([]*OperationHandle, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return nil, fmt.Errorf("control: read operation handle store: %w", err)
@@ -379,7 +403,14 @@ func (s *OperationHandleStore) path(id string) string {
 	return filepath.Join(s.dir, id+".json")
 }
 
+// write persists handle for callers that do not already hold s.mu.
 func (s *OperationHandleStore) write(handle *OperationHandle) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeLocked(handle)
+}
+
+func (s *OperationHandleStore) writeLocked(handle *OperationHandle) error {
 	data, err := json.Marshal(handle)
 	if err != nil {
 		return fmt.Errorf("control: encode operation handle %s: %w", handle.OperationID, err)
