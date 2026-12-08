@@ -107,6 +107,30 @@ func setSplitThresholds(t *testing.T, reader *Reader, enter, exit int64) {
 	reader.fgEnterBytesPerSec, reader.fgExitBytesPerSec = enter, exit
 }
 
+// waitForegroundSplitArmed waits until the reader has observed a slow window's
+// rate sample and armed the adaptive split for entryID. The sample is recorded
+// after the window's blocks are published, so the reader that consumed the last
+// block can start the next Read before the fetch goroutine records the rate;
+// tests that rely on the split decision must wait for that observable state
+// instead of assuming the previous Read returned after the measurement.
+func waitForegroundSplitArmed(t *testing.T, reader *Reader, entryID string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reader.fgMu.Lock()
+		state := reader.fgSplit[entryID]
+		armed := state != nil && state.splitting
+		reader.fgMu.Unlock()
+		if armed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("adaptive split was not armed after a slow foreground window")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // TestAdaptiveForegroundSplit pins the adaptive switch: a slow foreground
 // window flips the object into the split mode for the following windows, a
 // fast one keeps a single stream, and QRYPT_FG_SPLIT=0 disables the feature
@@ -123,6 +147,7 @@ func TestAdaptiveForegroundSplit(t *testing.T) {
 		setSlowStreak(t, reader, 1)                 // one slow sample is enough in the test
 		setSplitThresholds(t, reader, 1<<40, 1<<40) // any measured rate counts as slow
 		first := readChunkAt(t, reader, 0)
+		waitForegroundSplitArmed(t, reader, "0/file.bin")
 		if len(first) != int(ChunkSize) {
 			t.Fatalf("first chunk = %d bytes, want %d", len(first), ChunkSize)
 		}
@@ -167,6 +192,7 @@ func TestAdaptiveForegroundSplit(t *testing.T) {
 		if n := callsInWindow(calls, 0, 1); n != 1 {
 			t.Fatalf("first window calls = %d, want 1", n)
 		}
+		waitForegroundSplitArmed(t, reader, "0/file.bin")
 		// The first slow sample arms the split, so the next window is fetched
 		// over several ranges instead of stalling playback for a whole window.
 		readChunkAt(t, reader, 1)
@@ -180,6 +206,7 @@ func TestAdaptiveForegroundSplit(t *testing.T) {
 		reader, drv := newFGSplitTestReader(t, content)
 		setSplitThresholds(t, reader, 1<<40, 1<<40)
 		readChunkAt(t, reader, 0) // measure a slow window and arm the split
+		waitForegroundSplitArmed(t, reader, "0/file.bin")
 		ctx := WithoutReadPrefetch(WithReadIntent(context.Background(), ReadIntentInteractive))
 		rc, err := reader.Read(ctx, "/file.bin", ChunkSize, int64(len(content))-ChunkSize)
 		if err != nil {
