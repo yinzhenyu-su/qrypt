@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yinzhenyu/qrypt/pkg/util"
 )
 
 // Durable operation record: the on-disk side of the idempotency contract in
@@ -383,7 +385,7 @@ func (s *OperationStore) write(rec *OperationRecord) error {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("control: commit operation %s: %w", rec.OperationID, err)
 	}
-	if err := syncDir(s.dir); err != nil {
+	if err := util.SyncDir(s.dir); err != nil {
 		return fmt.Errorf("control: fsync operation directory: %w", err)
 	}
 	return nil
@@ -426,13 +428,4 @@ func (s *OperationStore) cleanup() error {
 		excess--
 	}
 	return nil
-}
-
-func syncDir(dir string) error {
-	f, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return f.Sync()
 }

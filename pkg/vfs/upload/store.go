@@ -1037,16 +1037,8 @@ func (c *PendingStore) compactJournalLocked() error {
 	if err := os.Rename(tmp, c.journalPath()); err != nil {
 		return err
 	}
-	_ = syncParentDir(c.journalPath())
+	_ = util.SyncDir(filepath.Dir(c.journalPath()))
 	return nil
-}
-func syncParentDir(path string) error {
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
 }
 
 // --- upload_journal_ops.go ---
@@ -1210,7 +1202,7 @@ func PruneUploadJournalWithOptions(dir string, opts PruneOptions) (int, error) {
 	if err := os.Rename(tmp, journalPath); err != nil {
 		return pruned, err
 	}
-	_ = syncParentDir(journalPath)
+	_ = util.SyncDir(filepath.Dir(journalPath))
 	// The journal no longer references these staging files. Removing them
 	// after the rename keeps a failed prune from destroying data that a
 	// still-live journal entry points at; a leftover file on error is only

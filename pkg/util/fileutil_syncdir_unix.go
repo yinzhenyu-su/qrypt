@@ -2,13 +2,20 @@
 
 package util
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+)
 
-func syncParentDirectory(path string) error {
-	dir, err := os.Open(path)
+// SyncDir flushes the directory entry itself so a rename inside dir survives a
+// crash. Callers flush file contents themselves before renaming.
+func SyncDir(dir string) error {
+	f, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	defer dir.Close()
-	return dir.Sync()
+	defer f.Close()
+	return f.Sync()
 }
+
+func syncParentDirectory(path string) error { return SyncDir(filepath.Dir(path)) }

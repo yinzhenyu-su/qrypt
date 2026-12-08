@@ -54,6 +54,7 @@ scripts/ci/check-all.sh                # 本地完整 CI 门禁
 scripts/ci/check-hygiene.sh            # tidy -diff / actionlint / shellcheck / 空白与冲突标记
 scripts/ci/check-pr-title.sh "feat(cli): add a command"  # 校验 PR 标题
 scripts/ci/test-layers.sh fast         # 快速测试层
+scripts/ci/test-windows.sh             # 在 WSL 里复跑 Windows 单测门禁
 scripts/ci/check-coverage.sh -print    # 查看覆盖率（不 gate）
 scripts/schema/gen-driver-docs.py      # 重新生成驱动文档
 scripts/schema/gen-config-docs.py      # 重新生成配置文档

@@ -250,6 +250,16 @@ base64 内容仅通过标准输入传给 `gh secret set CONTRACT_CONFIG_TOML_B64
 并运行实际的 amd64 发布包，通过同一份 WinFsp 挂载冒烟后才进入 release job；
 Windows arm64 目前仍只做交叉编译验证。
 
+本地（WSL）复跑第 1 级门禁用 `scripts/ci/test-windows.sh`：它从 ci.yaml 读取
+包清单，交叉编译 windows/amd64 测试二进制，把工作树镜像到 Windows 系统盘后
+逐包运行（有 Go 构建缓存时约 2 分钟；`--keep` 保留现场）。不能直接在 WSL
+路径下启动 `.exe`：Windows 子进程继承的是 UNC 工作目录
+（`\\wsl.localhost\...`），`testing.Chdir` 与 TempDir 清理在 UNC 下会失败；
+WSL interop 还会把 `argv[0]` 降成文件名、把子进程 `PATH` 换成 Windows 侧
+`PATH`，所以脚本经 `scripts/ci/test-windows/` 的启动器传入绝对 `argv[0]`，
+`os.Args[0]` 自执行的测试（`pkg/logging`、`pkg/control` 的 crash helper）才能
+通过。真实 WinFsp 挂载冒烟仍只在 nightly/release 跑。
+
 注意：Windows 下 race 检测需要 cgo 工具链（runner 无 gcc），所以
 `-race` 只在 Linux 跑。
 

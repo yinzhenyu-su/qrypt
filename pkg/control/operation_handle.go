@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/yinzhenyu/qrypt/pkg/util"
 )
 
 const (
@@ -319,7 +321,7 @@ func (s *OperationHandleStore) Cleanup() error {
 		}
 	}
 	if len(remove) > 0 {
-		_ = syncDir(s.dir)
+		_ = util.SyncDir(s.dir)
 	}
 	return nil
 }
@@ -410,7 +412,7 @@ func (s *OperationHandleStore) write(handle *OperationHandle) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("control: publish operation handle %s: %w", handle.OperationID, err)
 	}
-	if err := syncDir(s.dir); err != nil {
+	if err := util.SyncDir(s.dir); err != nil {
 		return err
 	}
 	return nil
