@@ -828,6 +828,22 @@ where did it spend its time":
   file and hands the stream back. The read event for that passthrough instead
   reports the bytes the consumer drained, so the two differ by design.
 
+### Measure Mount Read Memory
+
+`scripts/dev/mount-mem.py` starts a disposable localfs mount, samples its
+process-group RSS while reading one file sequentially and at random offsets,
+and prints throughput plus the mount's read-memory counters:
+
+```sh
+scripts/dev/mount-mem.py --mode both --size 512m --cache 512M --stats
+```
+
+The workload and sampling interval are fixed so numbers are comparable across
+builds. Use it as the baseline when changing the read cache, the hot-chunk
+budget (`read.HotChunkLimit`), or the Core data plane. `--cache 0` measures the
+in-memory hot-chunk path alone, and `--json` emits one object per run. The
+script never touches a configured mount or the user's credentials.
+
 ## Inspect Cross-Mount Transfers
 
 For copy or transfer issues, provide both endpoints and both mount names:
