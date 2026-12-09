@@ -71,7 +71,18 @@ bulk split policy into an explicit worker count and part size
 part and the source never interprets policy. `ReadStream` has no separate read
 engine: each refill calls the ordinary `Read` for one plan window, marked silent
 so the stream still reports a single read record, and keeps one lifetime scope
-so the lookahead scheduled by a refill survives until the handle is closed. Idle/truncation retries resume
+so the lookahead scheduled by a refill survives until the handle is closed.
+`ReadStreamAt` serves open-ended ranges from a non-zero offset the same way.
+The Core data plane serves unbounded and large bounded reads through these
+streams (small ranges keep the one-shot `Read`), so a download never holds the
+whole object in memory. When a durable read cache is configured, stream refills
+skip the in-memory hot chunk cache: the durable cache already stores the
+lookahead window, and a second copy in the Core would not be read again by the
+same stream. Without a durable cache the hot cache remains the only reuse path
+and is kept. The hot cache itself is bounded by `read.HotChunkLimit` (32 chunks,
+about 16 MiB with the default 512 KiB chunk size): enough for the current prefetch
+window and a few concurrent readers, while anything beyond falls back to the
+durable cache, so a mount's read memory does not grow with the number of chunks read. Idle/truncation retries resume
 at the first unpublished block, under the original total deadline and retry
 limits, without replaying delivered bytes. Unknown-size objects retain buffered
 whole-window validation. Closing a running job cancels it; admission is released

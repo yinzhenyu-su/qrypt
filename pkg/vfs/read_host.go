@@ -18,6 +18,9 @@ import (
 // StreamReader is the streaming read surface implemented by the VFS.
 type StreamReader = read.StreamReader
 
+// StreamReaderAt is the offset-aware streaming read surface.
+type StreamReaderAt = read.StreamReaderAt
+
 // ContextReader is the optional per-read cancellation surface for streams.
 type ContextReader = read.ContextReader
 
@@ -188,6 +191,11 @@ func (v *VFS) ReadRaw(ctx context.Context, path string, offset, size int64) (rc 
 // ReadStream opens path for sequential streaming reads (bounded memory).
 func (v *VFS) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
 	return v.reader.ReadStream(ctx, path)
+}
+
+// ReadStreamAt opens path for a bounded-memory stream starting at offset.
+func (v *VFS) ReadStreamAt(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	return v.reader.ReadStreamAt(ctx, path, offset)
 }
 
 // CancelReadPrefetch stops speculative prefetch for path without dropping

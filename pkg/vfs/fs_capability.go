@@ -9,7 +9,8 @@ import "sort"
 type Capability string
 
 const (
-	// CapabilityStreamRead gates the streaming read surface (StreamReader).
+	// CapabilityStreamRead gates the streaming read surface (StreamReader
+	// and the optional offset-aware StreamReaderAt).
 	CapabilityStreamRead Capability = "stream_read"
 	// CapabilityReleaseReadSession gates open-file hint cleanup
 	// (ReadSessionReleaser).

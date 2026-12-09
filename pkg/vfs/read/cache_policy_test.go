@@ -40,6 +40,22 @@ func TestCachePolicyAdmit(t *testing.T) {
 	}
 }
 
+func TestCachePolicyAdmitHotCacheOff(t *testing.T) {
+	cache := &recordingCache{}
+	state := NewState(cache)
+	policy := newCachePolicy(state)
+	entry := drive.Entry{ID: "id", Size: 1}
+
+	ctx := withHotCacheOff(WithReadPlan(context.Background(), ReadPlan{Intent: ReadIntentInteractive}))
+	policy.Admit(ctx, entry, "cache", 0, []byte("chunk"))
+	if cache.putCount() != 1 {
+		t.Fatalf("durable puts = %d, want 1", cache.putCount())
+	}
+	if _, ok := state.hotChunk("cache", 0); ok {
+		t.Fatal("hot chunk retained for a hot-cache-off read")
+	}
+}
+
 func TestParallelCacheAdmissionKeepsHotOnly(t *testing.T) {
 	data := bytes.Repeat([]byte("a"), ChunkSize*4)
 	cache := &recordingCache{}

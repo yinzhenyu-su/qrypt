@@ -19,12 +19,17 @@ import (
 // lockstep. When the executor starts probing another optional interface, add
 // it to both the compile-time guards and TestSyncWriteCapabilitiesMatch.
 var (
-	_ vfs.ModTimeWriter = (*vfs.VFS)(nil)
-	_ vfs.ModTimeWriter = (*vfs.Namespace)(nil)
-	_ vfs.ModTimeWriter = (*fsclient.FS)(nil)
-	_ vfs.UploadWriter  = (*vfs.VFS)(nil)
-	_ vfs.UploadWriter  = (*vfs.Namespace)(nil)
-	_ vfs.UploadWriter  = (*fsclient.FS)(nil)
+	_ vfs.ModTimeWriter  = (*vfs.VFS)(nil)
+	_ vfs.ModTimeWriter  = (*vfs.Namespace)(nil)
+	_ vfs.ModTimeWriter  = (*fsclient.FS)(nil)
+	_ vfs.UploadWriter   = (*vfs.VFS)(nil)
+	_ vfs.UploadWriter   = (*vfs.Namespace)(nil)
+	_ vfs.UploadWriter   = (*fsclient.FS)(nil)
+	_ vfs.StreamReader   = (*vfs.VFS)(nil)
+	_ vfs.StreamReader   = (*vfs.Namespace)(nil)
+	_ vfs.StreamReader   = (*fsclient.FS)(nil)
+	_ vfs.StreamReaderAt = (*vfs.VFS)(nil)
+	_ vfs.StreamReaderAt = (*vfs.Namespace)(nil)
 )
 
 // TestSyncWriteCapabilitiesMatch checks the same property through a table so

@@ -175,6 +175,22 @@ func (n *Namespace) ReadStream(ctx context.Context, path string) (io.ReadCloser,
 	return streamer.ReadStream(ctx, rest)
 }
 
+// ReadStreamAt opens a bounded-memory sequential reader starting at offset.
+func (n *Namespace) ReadStreamAt(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	mount, rest, root, err := n.resolve(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if root {
+		return nil, fmt.Errorf("vfs: cannot stream namespace root")
+	}
+	streamer, ok := any(mount).(StreamReaderAt)
+	if !ok {
+		return nil, fmt.Errorf("vfs: offset read stream unsupported")
+	}
+	return streamer.ReadStreamAt(ctx, rest, offset)
+}
+
 // ReleaseReadSession forwards open-file lifecycle cleanup to every mounted
 // VFS. Session identifiers are process-wide, so at most one mount owns it.
 func (n *Namespace) ReleaseReadSession(sessionID uint64) {

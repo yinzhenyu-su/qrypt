@@ -27,7 +27,7 @@ func (p *CachePolicy) Admit(ctx context.Context, entry drive.Entry, cacheKey str
 	if p == nil || cacheKey == "" {
 		return
 	}
-	if p.hot != nil {
+	if p.hot != nil && !hotCacheOff(ctx) {
 		p.hot.putHotChunk(cacheKey, index, chunk)
 	}
 	if plan, ok := readPlanFromContext(ctx); ok && !plan.cacheWrites() {

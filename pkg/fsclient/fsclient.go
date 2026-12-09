@@ -70,12 +70,24 @@ func (f *FS) ReadRaw(ctx context.Context, path string, offset, size int64) (io.R
 	return stream, nil
 }
 
+// ReadStream opens a bounded-memory sequential read of the whole file. The
+// Core serves the response incrementally, so callers that copy the stream to
+// a file or socket never hold the object in memory.
+func (f *FS) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
+	stream, err := f.client.FSReadStream(ctx, path, 0, 0, false)
+	if err != nil {
+		return nil, mapFSError(err)
+	}
+	return stream, nil
+}
+
 // Capabilities declares the optional surfaces this client implements so the
 // CLI gates (`fs df`, `fs cat --raw`, `fs pending`) behave like they do on a
 // local VFS.
 func (f *FS) Capabilities() []vfs.Capability {
 	return []vfs.Capability{
 		vfs.CapabilityRawRead,
+		vfs.CapabilityStreamRead,
 		vfs.CapabilitySpace,
 		vfs.CapabilityMountSpace,
 		vfs.CapabilityUploadInspection,

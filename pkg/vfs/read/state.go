@@ -25,7 +25,9 @@ const (
 	// 预取不能占满所有普通读取槽位，否则多个文件同时访问时会影响前台读取。
 	PrefetchLimit = max(1, min(4, MaxConcurrency-HighReserve))
 	// HotChunkLimit 是单个 VFS 实例保留在内存热缓存中的最大块数量。
-	HotChunkLimit = 96
+	// 32 块约 16 MiB（默认 512 KiB/块），够当前预取窗口和少量并发读者使用；
+	// 超出的块回退到持久化读缓存，避免挂载点持续/随机读取时内存随读取量增长。
+	HotChunkLimit = 32
 	// RangeHitLimit 是范围命中统计允许保留的最大条目数量。
 	RangeHitLimit = 1024
 	// RangePromoteHits 是把重复范围访问提升为热缓存访问所需的命中次数，
