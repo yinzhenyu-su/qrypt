@@ -31,6 +31,29 @@ type Reader struct {
 	source   *drive.ReadSource
 	policy   *CachePolicy
 	faults   ReadFaultInjector
+	// exactSeekReads makes cache-disabled seeks fetch their exact range
+	// instead of a chunk-aligned window. Set by the composition root when no
+	// durable read cache exists; direct-domain users keep it off.
+	exactSeekReads bool
+
+	// directMu guards the short chain of exact ranges that covers the extra
+	// adjacent reads a kernel issues when it splits one seek into page-sized
+	// requests. Only used when exactSeekReads is on and the durable cache is off.
+	directMu       sync.Mutex
+	directChainKey string
+	directEnd      int64
+	directChain    int
+	directEnabled  bool
+	directBufKey   string
+	directBufStart int64
+	directBuf      []byte
+
+	// directBurstAt remembers, per chain key, when a seek's exact chain fell
+	// back into the window path. A session that keeps seeking (a player
+	// scrubbing one file) then prefers the window path, which pays one request
+	// per seek instead of a seed plus a fallback.
+	directBurstMu sync.Mutex
+	directBurstAt map[string]time.Time
 
 	// prefetchLogMu guards prefetchLog, the last scheduling decision reported
 	// for one cache key so repeated reads in the same window log once.
@@ -68,6 +91,10 @@ type ReaderDeps struct {
 	Source *drive.ReadSource
 	// ReadFaults is the probe-only fault registry. Nil disables injection.
 	ReadFaults ReadFaultInjector
+	// ExactSeekReads lets a cache-disabled seek read exactly the requested
+	// bytes instead of a chunk-aligned window. Callers leave it off unless
+	// the read cache is known to be disabled for the lifetime of the reader.
+	ExactSeekReads bool
 }
 
 // NewReader builds a read-domain reader from explicit dependencies. The
@@ -102,6 +129,7 @@ func NewReader(deps ReaderDeps) *Reader {
 		fgExitBytesPerSec:  fgSplitExitBytesPerSecDefault,
 		fgSlowWindows:      fgSplitSlowWindowsDefault,
 		fgThrottleMemory:   fgSplitThrottleMemoryDefault,
+		exactSeekReads:     deps.ExactSeekReads,
 	}
 	r.policy = newCachePolicy(deps.State)
 	return r
@@ -326,8 +354,100 @@ func (r *Reader) Read(ctx context.Context, path string, offset, size int64) (rc 
 			windowChunks = 2
 		}
 	}
+	directChainKey := directKey(cacheKey, hint.SessionID)
+	if hinted && r.exactSeekReads && r.durableCacheDisabled() && size > 0 {
+		// A kernel commonly splits one small read into two adjacent page-sized
+		// requests. The first direct fetch keeps one extra page so the follow-up
+		// is served from memory instead of paying a second round trip.
+		if buffered, ok := r.takeDirectBuffer(directChainKey, entry.ID, offset, size); ok {
+			r.updateReadOp(silent, activeID, func(op *vfstypes.DebugActiveOp) {
+				op.Phase = "direct_range"
+				op.RemoteID = entry.ID
+			})
+			extra := ReadEventExtra(readCtx, 1, nil)
+			extra["direct_range"] = true
+			extra["buffered"] = true
+			r.noteDirectRead(directChainKey, offset, int64(len(buffered)), false)
+			r.finishReadOp(silent, activeID)
+			r.recordReadOp(silent, opID, path, entry.ID, offset, size, int64(len(buffered)), "direct_range", 0, 0, 0, started, extra, nil)
+			countedBytes = int64(len(buffered))
+			return io.NopCloser(bytes.NewReader(buffered)), nil
+		}
+	}
+	suppressDirectSeek := decision.discontinuous && r.directSeekSuppressed(directChainKey)
+	if hinted && !suppressDirectSeek && !decision.stale && !hint.Concurrent && offset != 0 &&
+		size > 0 && size <= directRangeMaxBytes && r.exactSeekReads && r.durableCacheDisabled() &&
+		(decision.discontinuous || r.allowDirectFollowUp(directChainKey, offset)) {
+		// Nothing in a disabled read cache can serve this range again, so a
+		// seek would pay a chunk-aligned window for bytes it never reads.
+		// Fetch exactly the requested range and skip window/cache bookkeeping.
+		r.updateReadOp(silent, activeID, func(op *vfstypes.DebugActiveOp) {
+			op.Phase = "direct_range"
+			op.RemoteID = entry.ID
+		})
+		directCtx := applyIntentPriority(readCtx, ReadPlan{Intent: ReadIntentFromContext(ctx)})
+		directSize := size
+		if limit := entry.Size - offset; directSize > limit {
+			directSize = limit
+		}
+		fetchSize := directSize
+		if decision.discontinuous && size <= 16<<10 && offset%ChunkSize != 0 && entry.Size > 0 {
+			// Keep one page so the kernel's adjacent follow-up is a buffer hit.
+			if offset+fetchSize+(16<<10) <= entry.Size {
+				fetchSize += 16 << 10
+			}
+		}
+		var data []byte
+		var readErr error
+		if fetchSize > 0 {
+			data, readErr = r.source.Fetch(directCtx, entry, drive.RangePlan{
+				Offset:   offset,
+				Size:     fetchSize,
+				Timeouts: fetchTimeoutsFromContext(directCtx),
+				Priority: priority(directCtx),
+			})
+		}
+		if readErr != nil {
+			if ctx.Err() != nil {
+				r.state.cancelReadScope(ctx, cacheKey, "caller")
+			}
+			r.finishReadOp(silent, activeID)
+			r.recordReadOp(silent, opID, path, entry.ID, offset, size, 0, "direct_range", 0, 0, 0, started, nil, readErr)
+			return nil, readErr
+		}
+		r.storeDirectBuffer(directChainKey, offset, data)
+		delivered := data
+		if int64(len(delivered)) > directSize {
+			delivered = delivered[:directSize]
+		}
+		extra := ReadEventExtra(directCtx, 1, nil)
+		extra["direct_range"] = true
+		r.finishReadOp(silent, activeID)
+		r.recordReadOp(silent, opID, path, entry.ID, offset, size, int64(len(delivered)), "direct_range", 0, 0, 0, started, extra, nil)
+		r.noteDirectRead(directChainKey, offset, int64(len(delivered)), decision.discontinuous)
+		countedBytes = int64(len(delivered))
+		return io.NopCloser(bytes.NewReader(delivered)), nil
+	}
+	burstFallback := hinted && r.exactSeekReads && r.durableCacheDisabled() && r.directChainSpent(directChainKey, offset)
+	if burstFallback {
+		// Remember the burst per session: its next seek starts from the window
+		// path, so a playback session pays one request per seek while an
+		// isolated probe still fetches only its exact range.
+		r.noteDirectBurst(directChainKey)
+	}
+	if hinted {
+		// Any windowed read ends the exact-range chain: lookahead and cache
+		// bookkeeping now own the following bytes.
+		r.resetDirectChain(directChainKey)
+	}
 	plan := r.resolvePlan(ctx, windowChunks, stageFor(hinted, hint, decision))
 	windowChunks = plan.WindowChunks
+	if burstFallback && windowChunks < 2 {
+		// The exact seek chain ran into a larger burst. Merge two chunks like
+		// the initial seek window so the burst does not pay a second
+		// synchronous Range for its tail.
+		windowChunks = 2
+	}
 	if hinted && !decision.stale && (hint.Concurrent || !readPrefetchEnabled(ctx) || plan.PrefetchDepth == 0) {
 		r.state.scopes.cancelController(ctx, cacheKey)
 	}
@@ -396,6 +516,18 @@ func (r *Reader) Read(ctx context.Context, path string, offset, size int64) (rc 
 
 // beginReadOp starts an active operation for a read unless the read is a
 // silent stream refill.
+// durableCacheDisabled reports whether the durable read cache can never
+// serve a chunk back to this reader: either none is configured, or its
+// configured size turns it off. The hot-chunk registry is not affected.
+func (r *Reader) durableCacheDisabled() bool {
+	cache := r.state.cache
+	if cache == nil {
+		return true
+	}
+	disabled, ok := cache.(interface{ Disabled() bool })
+	return ok && disabled.Disabled()
+}
+
 func (r *Reader) beginReadOp(silent bool, op vfstypes.DebugActiveOp) uint64 {
 	if silent {
 		return 0
@@ -1109,6 +1241,138 @@ func (r *Reader) streamChunkWindow(ctx context.Context, entry drive.Entry, start
 // of an in-flight Range (idle stalls, truncated bodies, retryable status) are
 // owned by the drive layer alone.
 const maxWindowJoins = 2
+
+// directRangeMaxBytes bounds the cache-disabled seek fast path. Larger seeks
+// already fetch a window close to their own size, and sequential reads keep
+// their lookahead through the window path instead.
+const directRangeMaxBytes = 8 * ChunkSize
+
+// maxDirectFollowUps bounds how many adjacent exact ranges one seek may chain.
+// macOS FUSE splits a single read into page-sized requests, so the first one
+// looks discontinuous and the rest arrive contiguous; fetching those exactly
+// avoids a chunk window for bytes the next seek will not reuse. Sequential
+// streams leave the chain after a few requests and return to window/prefetch.
+const maxDirectFollowUps = 2
+
+// directBurstMemory keeps a seek-heavy session on the window path for a while
+// after one of its exact chains fell back into a burst. The trade-off is
+// deliberate: an isolated probe keeps the byte win, while repeated seeks in a
+// playback session pay one window request per seek instead of a seed plus a
+// fallback. The window is per session so a fresh probe handle is not affected.
+var directBurstMemory = 30 * time.Second
+
+func directKey(cacheKey string, sessionID uint64) string {
+	return fmt.Sprintf("%s\x00%d", cacheKey, sessionID)
+}
+
+// allowDirectFollowUp reports whether offset continues the exact-range chain
+// for this read session.
+func (r *Reader) allowDirectFollowUp(key string, offset int64) bool {
+	r.directMu.Lock()
+	defer r.directMu.Unlock()
+	return r.directEnabled && r.directChainKey == key && r.directChain > 0 && r.directChain < maxDirectFollowUps && r.directEnd == offset
+}
+
+// directChainSpent reports that this seek's bounded exact chain is used up and
+// the adjacent read that follows it is the start of a larger burst.
+func (r *Reader) directChainSpent(key string, offset int64) bool {
+	r.directMu.Lock()
+	defer r.directMu.Unlock()
+	return r.directEnabled && r.directChainKey == key && r.directChain >= maxDirectFollowUps && r.directEnd == offset
+}
+
+// noteDirectRead records a successful exact range for the chain.
+func (r *Reader) noteDirectRead(key string, offset, size int64, discontinuous bool) {
+	r.directMu.Lock()
+	defer r.directMu.Unlock()
+	if discontinuous || r.directChainKey != key || r.directEnd != offset {
+		r.directChain = 1
+		// Chunk-aligned streams belong to the window/prefetch pipeline; the
+		// chain only covers the page-sized requests a kernel splits a seek
+		// probe into.
+		r.directEnabled = offset%ChunkSize != 0 && size <= 256<<10
+	} else {
+		r.directChain++
+	}
+	r.directChainKey = key
+	r.directEnd = offset + size
+}
+
+// directSeekSuppressed reports whether this session recently turned an exact
+// seek chain into a burst, in which case the next seek should start from the
+// window path directly.
+func (r *Reader) directSeekSuppressed(key string) bool {
+	r.directBurstMu.Lock()
+	defer r.directBurstMu.Unlock()
+	at, ok := r.directBurstAt[key]
+	if !ok {
+		return false
+	}
+	if time.Since(at) > directBurstMemory {
+		delete(r.directBurstAt, key)
+		return false
+	}
+	return true
+}
+
+// noteDirectBurst records that the exact chain for this session fell back into
+// a windowed burst.
+func (r *Reader) noteDirectBurst(key string) {
+	r.directBurstMu.Lock()
+	defer r.directBurstMu.Unlock()
+	if r.directBurstAt == nil {
+		r.directBurstAt = make(map[string]time.Time)
+	}
+	now := time.Now()
+	r.directBurstAt[key] = now
+	for other, at := range r.directBurstAt {
+		if now.Sub(at) > directBurstMemory {
+			delete(r.directBurstAt, other)
+		}
+	}
+}
+
+// resetDirectChain stops chaining after a windowed read.
+func (r *Reader) resetDirectChain(key string) {
+	r.directMu.Lock()
+	defer r.directMu.Unlock()
+	if r.directChainKey == key {
+		r.directChain = 0
+		r.directBufKey = ""
+		r.directBuf = nil
+	}
+}
+
+// storeDirectBuffer keeps the extra page fetched for a seek probe so the
+// kernel's adjacent follow-up read is served from memory.
+func (r *Reader) storeDirectBuffer(key string, offset int64, data []byte) {
+	r.directMu.Lock()
+	defer r.directMu.Unlock()
+	if len(data) == 0 {
+		r.directBufKey = ""
+		r.directBuf = nil
+		return
+	}
+	r.directBufKey = key
+	r.directBufStart = offset
+	r.directBuf = data
+}
+
+// takeDirectBuffer returns bytes from the extra page kept by the previous
+// direct read, if the request lies entirely inside it.
+func (r *Reader) takeDirectBuffer(key, fid string, offset, size int64) ([]byte, bool) {
+	r.directMu.Lock()
+	defer r.directMu.Unlock()
+	if r.directBufKey != key || len(r.directBuf) == 0 {
+		return nil, false
+	}
+	start := offset - r.directBufStart
+	end := start + size
+	if start < 0 || end > int64(len(r.directBuf)) {
+		return nil, false
+	}
+	return r.directBuf[start:end], true
+}
 
 func storeWindowChunks(ctx context.Context, backend readWindowBackend, entry drive.Entry, startIndex, endIndex int64, data []byte) map[int64][]byte {
 	chunks := make(map[int64][]byte, len(data)/ChunkSize+1)

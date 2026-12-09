@@ -220,6 +220,9 @@ func New(driver drive.Driver, opts Options) (*VFS, error) {
 
 		Source:     source,
 		ReadFaults: v.readFaults,
+		// Without a durable read cache a seek can never reuse its window, so
+		// fetch the exact range instead of a chunk-aligned one.
+		ExactSeekReads: stores.readCacheStore == nil || stores.readCacheStore.Disabled(),
 	})
 	v.lister = listing.NewLister(listing.ListerDeps{
 		Remote:    newVFSListingRemote(v),

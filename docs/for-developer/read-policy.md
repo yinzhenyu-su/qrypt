@@ -88,6 +88,25 @@ limits, without replaying delivered bytes. Unknown-size objects retain buffered
 whole-window validation. Closing a running job cancels it; admission is released
 after its fetch has stopped.
 
+When a mount has no durable read cache, a hinted seek fetches exactly the
+requested bytes instead of a chunk-aligned window. Nothing in a disabled cache
+can serve that window again, and FUSE commonly starts a seek with a 16 KiB
+probe, so aligning it to a 512 KiB chunk multiplied the bytes a probe pulled
+from the backend by 32. The fast path covers a discontinuous read of at most
+eight chunks. A probe that starts unaligned also keeps one extra page: a
+kernel often splits one seek into two adjacent page-sized requests, and that
+extra page serves the follow-up from memory instead of pulling its own chunk
+window or paying a second round trip. Aligned streams and reads from offset
+zero keep the window and prefetch pipeline. If the adjacent reads continue past
+the buffer, the chain stops and the next read returns to a merged two-chunk
+window, so a player's seek-plus-burst pays one seed request and one window
+request instead of one request per page. Once a session has produced such a
+burst, its later seeks start from the window path directly for the next 30
+seconds: a playing session pays one request per seek, while a fresh probe
+handle still fetches only its exact range. The first seek after an idle period
+keeps the seed, which is the price of not knowing whether the read will become
+a burst.
+
 Range attempts have a single owner: the drive layer replays idle stalls,
 truncated bodies and retryable status codes, resuming at the first unpublished
 block under one fetch deadline, so a slow provider never forces the read layer

@@ -14,14 +14,15 @@ type testReadBackend interface {
 	Read(context.Context, drive.Entry, int64, int64) (io.ReadCloser, error)
 }
 type testReaderDeps struct {
-	Host       Host
-	State      *State
-	Observer   ReadObserver
-	Health     HealthRecorder
-	Counters   CounterRecorder
-	Profile    drive.ReadPolicy
-	Source     *drive.ReadSource
-	ReadFaults ReadFaultInjector
+	Host           Host
+	State          *State
+	Observer       ReadObserver
+	Health         HealthRecorder
+	Counters       CounterRecorder
+	Profile        drive.ReadPolicy
+	Source         *drive.ReadSource
+	ReadFaults     ReadFaultInjector
+	ExactSeekReads bool
 }
 
 func newTestReader(d testReaderDeps) *Reader {
@@ -35,7 +36,7 @@ func newTestReader(d testReaderDeps) *Reader {
 			panic(err)
 		}
 	}
-	return NewReader(ReaderDeps{Host: d.Host, State: d.State, Observer: d.Observer, Health: d.Health, Counters: d.Counters, Source: d.Source, ReadFaults: d.ReadFaults})
+	return NewReader(ReaderDeps{Host: d.Host, State: d.State, Observer: d.Observer, Health: d.Health, Counters: d.Counters, Source: d.Source, ReadFaults: d.ReadFaults, ExactSeekReads: d.ExactSeekReads})
 }
 
 // hostReadDriver adapts isolated read-domain hosts. Mounted readers receive the
