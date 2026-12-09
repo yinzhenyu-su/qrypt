@@ -118,8 +118,10 @@ func newHTTPClient(timeout time.Duration) *http.Client {
 // downloadResponseHeaderTimeout bounds how long the CDN may take to send
 // response headers. A dead edge otherwise burns the whole retry budget on
 // 30-second waits before the read reaches its own budget (~2 minutes of
-// "driver_open" latency measured on a real mount).
-const downloadResponseHeaderTimeout = 10 * time.Second
+// "driver_open" latency measured on a real mount). Response headers normally
+// arrive well under a second (p90 ~0.5s on a healthy mount), so five seconds
+// still leaves plenty of headroom while halving the worst-case stall.
+const downloadResponseHeaderTimeout = 5 * time.Second
 
 // newDownloadHTTPClient keeps no whole-request timeout: reads are bounded by
 // the read domain's idle/total fetch budgets so a large Range can stream.

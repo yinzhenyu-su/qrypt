@@ -760,18 +760,19 @@ func apiError(resp respEnvelope) error {
 }
 
 // traceReadCloser reports a body read failure and the body's delivery time.
-// It deliberately makes no throughput judgement: "slow" is not a connection
-// failure, and the read layer's own idle and total bounds already stop a
-// stalled fetch.
+// It makes no throughput judgement itself: it reports a completed-but-slow
+// body through onSlowBody and leaves the penalty thresholds to the driver, so
+// the read layer's own idle and total bounds remain the only failure sources.
 type traceReadCloser struct {
 	io.ReadCloser
-	fid     string
-	offset  int64
-	size    int64
-	start   time.Time
-	read    int64
-	busy    time.Duration
-	onError func(error, int64, time.Duration)
+	fid        string
+	offset     int64
+	size       int64
+	start      time.Time
+	read       int64
+	busy       time.Duration
+	onError    func(error, int64, time.Duration)
+	onSlowBody func(int64, time.Duration)
 }
 
 // errDownloadShortBody marks a body that ended before the requested range was
@@ -799,6 +800,9 @@ func (r *traceReadCloser) Read(p []byte) (int, error) {
 func (r *traceReadCloser) Close() error {
 	err := r.ReadCloser.Close()
 	logging.L.DebugfEvery("quark.read_body", time.Second, "[QUARK] ReadBody fid=%q offset=%d size=%d read=%d err=%v dur=%s provider=%s", r.fid, r.offset, r.size, r.read, err, time.Since(r.start), r.busy)
+	if err == nil && r.size > 0 && r.read == r.size && r.onSlowBody != nil {
+		r.onSlowBody(r.read, r.busy)
+	}
 	return err
 }
 
