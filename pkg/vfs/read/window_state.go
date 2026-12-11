@@ -171,6 +171,14 @@ func (s *State) beginWindowLoad(key string, load *windowLoad) (*windowLoad, bool
 	if existing := s.windows.loads[key]; existing != nil {
 		return existing, true
 	}
+	// A same-session foreground window that wholly covers this range already
+	// fetches these bytes. Join it instead of asking the provider for a second
+	// copy: a per-chunk read inside a merged seek window would otherwise
+	// duplicate the Range. Another session's lookahead stays excluded here;
+	// waitWindow's size and head-block rules keep a seek from paying for it.
+	if covering := s.coveringWindowLocked(load); covering != nil {
+		return covering, true
+	}
 	s.noteWindowOverlapLocked(load)
 	load.key = key
 	s.windows.loads[key] = load
@@ -184,6 +192,30 @@ func (s *State) beginWindowLoad(key string, load *windowLoad) (*windowLoad, bool
 	}
 	s.quiesceSignal()
 	return load, false
+}
+
+// coveringWindowLocked returns the in-flight load whose window wholly covers
+// load's range, preferring the closest fit so a join never waits on a wider
+// window than it needs. Callers hold windows.mu.
+func (s *State) coveringWindowLocked(load *windowLoad) *windowLoad {
+	var best *windowLoad
+	for _, other := range s.windows.loads {
+		if other.fid != load.fid || other.start > load.start || other.end < load.end {
+			continue
+		}
+		if other.prefetch || other.sessionID != load.sessionID {
+			continue
+		}
+		switch {
+		case best == nil:
+			best = other
+		case other.end-other.start < best.end-best.start:
+			best = other
+		case other.end-other.start == best.end-best.start && other.key < best.key:
+			best = other
+		}
+	}
+	return best
 }
 
 // noteWindowOverlapLocked counts chunks a new load shares with loads already

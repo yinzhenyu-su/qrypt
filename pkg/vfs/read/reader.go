@@ -868,7 +868,7 @@ func (r *Reader) loadWindow(ctx context.Context, entry drive.Entry, startIndex i
 		}
 	}
 	key := WindowShapeKey(WindowKey(LoadKey(r.host, entry), startIndex, endIndex), streams)
-	load := &windowLoad{fid: cacheKey, start: startIndex, end: endIndex, streams: streams, intent: plan.Intent, done: make(chan struct{})}
+	load := &windowLoad{fid: cacheKey, start: startIndex, end: endIndex, streams: streams, intent: plan.Intent, sessionID: readSession(ctx), done: make(chan struct{})}
 	if entry.Size > 0 {
 		// Known-size windows publish completed blocks: initialize the per-block
 		// channels before the load is registered so joiners can wait on them.

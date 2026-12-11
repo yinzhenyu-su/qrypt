@@ -24,6 +24,31 @@ stream; lookahead size is fixed by the resolved W×D horizon. FUSE sequential
 eligibility never rewrites the original intent or cache admission. Stream
 refill re-evaluates the access stage.
 
+Core streaming reads are download-shaped (`fs get`/`fs cat`, HTTP bodies, sync
+destinations) and tag the context with `Bulk` intent in
+`coreFSService.streamRead`, so a download uses the driver's bulk parts (parallel
+ranges) instead of one interactive window. Bulk reads skip durable cache writes
+(`ReadPlan.cacheWrites`); this is deliberate: without admission control a
+multi-gigabyte download would evict the playback cache.
+
+Reproduce the download baseline with `scripts/dev/read-bench.py --path
+/<mount>/<file> --bytes 256MiB`; it builds a client that matches a `go run`
+Core, consumes only a bounded prefix, and reports MiB/s. The throughput delta is
+CDN- and time-dependent (paired reruns have shown both a 2x gain and no gain on
+the same mount), while the cache-write skip is deterministic.
+
+Compare `BulkPolicy` variants against the HTTP stream path with
+`scripts/dev/read-bench.py policy-ab`. It patches only the `DefaultReadPolicy`
+Bulk line per variant (refuses a dirty file, restores it on exit), gives every
+variant a fresh home and a zero-byte read cache, and reports per-offset
+time-to-first-byte, total time, and the Core's sampled peak RSS for sequential
+and concurrent range reads. Measured on quark-download (2026-12-11, 32 MiB
+reads, cache disabled): 8 MiB, 4 MiB and 2 MiB bulk windows all peaked at
+54-58 MB for one stream and 97-102 MB for four, with the same throughput, so
+the window size is not the memory lever. Peak RSS follows allocation churn (a
+32 MiB read allocates about 228 MB across pump, prefetch assembly, chunk and
+refill buffers) rather than the live heap, which stays under 11 MB.
+
 Sequential playback reads are small FUSE reads, so a caller window pins one
 single connection and only reaches the provider's per-stream rate. Quark
 therefore recommends a fixed 2 MiB sequential window (initial and seek keep the
@@ -151,7 +176,8 @@ The runtime snapshot also carries lookahead accounting
 (`deduped_lookahead_chunks` and `overlapping_window_chunks`) so a scheduling
 regression shows up in a counter instead of only in the wire bytes: the
 scheduler skips ranges an in-flight window already covers, and a window that
-still overlaps another one increments the second counter.
+still overlaps another one increments the second counter — on a healthy run
+neither duplicate is admitted, so any growth there is a regression.
 
 With debug logging enabled, `[READ]` lines retain initial/seek completion,
 window fetches, prefetches and foreground wait transitions even after the
@@ -159,7 +185,11 @@ diagnostic history wraps. Match the operation ID, window range and session to
 follow `read_access` → `wait_window_begin` → `wait_window_done`; a joined
 window that finishes without the target block is a miss and the read continues
 with its own `fetch_window`. Coalescing during window registration uses the
-corresponding `wait_window_load_*` phases.
+corresponding `wait_window_load_*` phases. Registration joins any same-session
+foreground window that wholly covers the requested range, so a per-chunk read
+inside a merged seek window never issues a duplicate Range; another session's
+speculative window is still gated by the size and head-block rules in
+`wait_window`.
 
 `source_range_begin` / `source_range_end` identify each observed driver call by
 `source_id` and `range_id`. `source_in_flight` counts active calls across the source,
