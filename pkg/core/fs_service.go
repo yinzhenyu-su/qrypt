@@ -195,6 +195,12 @@ const streamReadThreshold = int64(8 << 20)
 // streamRead opens a bounded-memory sequential stream from offset when the
 // filesystem exposes the offset-aware surface.
 func (s coreFSService) streamRead(ctx context.Context, path string, offset int64) (io.ReadCloser, bool) {
+	// Streaming reads are download-shaped (fs get/cat, HTTP bodies, sync
+	// destinations): tag them bulk so the read layer uses the driver's bulk
+	// parts (parallel ranges) instead of one interactive window. Bulk reads
+	// skip durable cache writes on purpose; a multi-gigabyte download must not
+	// evict the playback cache.
+	ctx = vfs.WithReadIntent(ctx, vfs.ReadIntentBulk)
 	if offset == 0 {
 		if streamer, ok := s.fs().(vfs.StreamReader); ok {
 			rc, err := streamer.ReadStream(ctx, path)

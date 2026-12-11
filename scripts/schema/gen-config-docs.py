@@ -167,6 +167,12 @@ def generate():
     sections.append("")
     sections.append(build_field_rows(read_cache_props))
     sections.append("")
+    sections.append(
+        "下载（`fs get`/`fs cat`、HTTP GET、sync 目标写入）使用批量并行读取，但\n"
+        "不写入读取缓存：避免下载一个大文件把播放缓存全部挤出。重复读取同一文件时\n"
+        "按未缓存处理。"
+    )
+    sections.append("")
 
     read_profile_props, read_profile_desc = section(defs, "readConfig")
     sections.append("## 读取策略（`[mounts.read]`）")

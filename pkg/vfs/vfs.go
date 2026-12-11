@@ -211,6 +211,7 @@ func New(driver drive.Driver, opts Options) (*VFS, error) {
 		closeDone:     make(chan struct{}),
 	}
 	v.uploads = newUploadDomain(v, stores.uploadStore, opts, done)
+	readCache := stores.readCacheStore
 	v.reader = read.NewReader(read.ReaderDeps{
 		Host:     newVFSReadHost(v),
 		State:    v.read,
@@ -222,7 +223,7 @@ func New(driver drive.Driver, opts Options) (*VFS, error) {
 		ReadFaults: v.readFaults,
 		// Without a durable read cache a seek can never reuse its window, so
 		// fetch the exact range instead of a chunk-aligned one.
-		ExactSeekReads: stores.readCacheStore == nil || stores.readCacheStore.Disabled(),
+		ExactSeekReads: readCache == nil || readCache.Disabled(),
 	})
 	v.lister = listing.NewLister(listing.ListerDeps{
 		Remote:    newVFSListingRemote(v),

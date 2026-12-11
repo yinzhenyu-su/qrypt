@@ -14,12 +14,14 @@ import (
 // methods the streaming read path actually reaches.
 type streamFakeFS struct {
 	BuiltFileSystem
-	readCalls     int
-	streamCalls   int
-	streamAtCalls int
-	rawCalls      int
-	capabilities  []vfs.Capability
-	streamErr     error
+	readCalls      int
+	streamCalls    int
+	streamAtCalls  int
+	rawCalls       int
+	streamIntent   vfs.ReadIntent
+	streamAtIntent vfs.ReadIntent
+	capabilities   []vfs.Capability
+	streamErr      error
 }
 
 func (f *streamFakeFS) Read(context.Context, string, int64, int64) (io.ReadCloser, error) {
@@ -27,16 +29,18 @@ func (f *streamFakeFS) Read(context.Context, string, int64, int64) (io.ReadClose
 	return io.NopCloser(strings.NewReader("buffered")), nil
 }
 
-func (f *streamFakeFS) ReadStream(context.Context, string) (io.ReadCloser, error) {
+func (f *streamFakeFS) ReadStream(ctx context.Context, _ string) (io.ReadCloser, error) {
 	f.streamCalls++
+	f.streamIntent = vfs.ReadIntentFromContext(ctx)
 	if f.streamErr != nil {
 		return nil, f.streamErr
 	}
 	return io.NopCloser(strings.NewReader("streamed")), nil
 }
 
-func (f *streamFakeFS) ReadStreamAt(context.Context, string, int64) (io.ReadCloser, error) {
+func (f *streamFakeFS) ReadStreamAt(ctx context.Context, _ string, _ int64) (io.ReadCloser, error) {
 	f.streamAtCalls++
+	f.streamAtIntent = vfs.ReadIntentFromContext(ctx)
 	if f.streamErr != nil {
 		return nil, f.streamErr
 	}
@@ -178,5 +182,33 @@ func TestReadStreamRawUsesReadRaw(t *testing.T) {
 	}
 	if fs.rawCalls != 1 {
 		t.Fatalf("raw calls = %d, want 1", fs.rawCalls)
+	}
+}
+
+func TestReadStreamUsesBulkIntentForDownload(t *testing.T) {
+	fs := &streamFakeFS{capabilities: []vfs.Capability{vfs.CapabilityStreamRead}}
+	svc := newStreamTestService(fs)
+
+	rc, err := svc.ReadStream(context.Background(), "/file", 0, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllString(t, rc)
+	if fs.streamIntent != vfs.ReadIntentBulk {
+		t.Fatalf("stream intent = %v, want bulk", fs.streamIntent)
+	}
+}
+
+func TestReadStreamAtUsesBulkIntentForRangeDownload(t *testing.T) {
+	fs := &streamFakeFS{capabilities: []vfs.Capability{vfs.CapabilityStreamRead}}
+	svc := newStreamTestService(fs)
+
+	rc, err := svc.ReadStream(context.Background(), "/file", 4096, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = readAllString(t, rc)
+	if fs.streamAtIntent != vfs.ReadIntentBulk {
+		t.Fatalf("stream-at intent = %v, want bulk", fs.streamAtIntent)
 	}
 }

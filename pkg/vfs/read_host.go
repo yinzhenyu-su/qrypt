@@ -251,6 +251,7 @@ const (
 )
 
 var WithReadIntent = read.WithReadIntent
+var ReadIntentFromContext = read.ReadIntentFromContext
 
 type ReadPriority = read.Priority
 
