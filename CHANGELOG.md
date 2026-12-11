@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Migration notes
+- Control protocol v2 replaces the create/write/flush write trio with a resumable upload session. A client refuses to talk to a Core that speaks another protocol version, so after upgrading stop the previous resident Core (`qrypt core stop`) and restart any FUSE mounts it hosted before using the new client.
+- `qrypt core endpoint`, `qrypt fs crypt-encode` and `qrypt fs crypt-decode` remain available as hidden compatibility aliases in this release and print a one-time deprecation notice; use `qrypt core status --json` and `qrypt crypt encode|decode` instead. They are removed in the next minor release.
+- Every `fs` command now runs through the resident Core's namespace instead of opening the mounts inside the CLI process; the first command lazily starts a Core for that configuration.
+
 ## v0.7.1 (2026-11-19)
 
 ### Features
