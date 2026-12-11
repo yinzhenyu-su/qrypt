@@ -220,15 +220,17 @@ func (r *chunkedStreamReader) refill(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	data, readErr := io.ReadAll(rc)
-	closeErr := rc.Close()
-	if readErr != nil {
+	buf := make([]byte, want)
+	n, readErr := io.ReadFull(rc, buf)
+	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+		_ = rc.Close()
 		return readErr
 	}
+	closeErr := rc.Close()
 	if closeErr != nil {
 		return closeErr
 	}
-	r.buf = data
+	r.buf = buf[:n]
 	return nil
 }
 
