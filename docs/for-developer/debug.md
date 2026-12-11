@@ -952,6 +952,24 @@ retry count, last error, and next retry time. `fs journal` checks
 `pending.jsonl`, missing staging files, size mismatches, and orphan staging
 files.
 
+## Inspect A Failed CI Run
+
+`gh run view --log-failed` truncates crash output, so the goroutine dump is
+missing exactly when a run died in the runtime. Fetch the full job stream
+instead:
+
+```sh
+scripts/ci/fetch-run-log.sh <run-id>             # failed jobs, matching lines
+scripts/ci/fetch-run-log.sh <run-id> --job <id>  # one job by id
+scripts/ci/fetch-run-log.sh <run-id> --raw       # whole sanitized log
+```
+
+Logs are written to `$TMPDIR/qrypt-ci-logs/<run-id>/`, one file per job, with
+the runner's RFC3339 prefixes and ANSI colors stripped. The default summary
+keeps `--- FAIL`, `FAIL`, `fatal error:`, `panic:`, `##[error]` and similar
+lines, which is enough to name the failing package and the crash; `--grep`
+adds a pattern and `--max-lines` caps the matches (default 200).
+
 ## Endpoint Reference
 
 Use `debug raw` when you need one endpoint directly:
