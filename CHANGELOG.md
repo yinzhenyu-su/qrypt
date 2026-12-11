@@ -1,11 +1,78 @@
 # Changelog
 
-## Unreleased
+## v0.8.0 (2026-12-11)
+
+### Features
+- feat(control,core,cli): run long operations as durable handles
+- feat(control,fsclient,cli): replace the write trio with an upload session
+- feat(control,cli): reconcile durable write operations explicitly
+- feat(cli): expose durable write operations in core ops and status
+- feat(control): persist and classify durable write operations
+- feat(http): add write endpoints to the HTTP gateway (#64)
+- feat(fs): route every fs command through the resident Core (#63)
+- feat(core): open namespace mounts lazily (#62)
+- feat(fs): derive the namespace root listing from configuration (#60)
+- feat(fs): serve fs sync through the resident Core (#58)
+- feat(core): verify protocol and configuration when attaching clients (#57)
+- feat(control): make fs mutations idempotent and notify FUSE on copy (#59)
+- feat(http): serve a read-only HTTP API from the resident Core (#44)
+- feat(fs): serve write commands from the resident Core (#43)
+- feat(fs): serve read commands from the resident Core (#42)
+- feat(cache): persist directory listing cache (#41)
+- feat(core): serve fs data plane from the resident Core (#39)
+- feat(core): host FUSE mounts in the resident Core (#38)
+- feat(core): add single-writer owner lock and resident core (#36)
+
+### Bug fixes
+- fix(control): serialize operation-handle store file reads and writes
+- fix(crypt,quark,vfs): reject provider-renamed objects instead of trusting local names
+- fix(control,util,vfs): fsync directories only where the platform allows it
+- fix(vfs): let cache clear reclaim batches from a previously enabled cache
+- fix(mount): report backend capacity through FUSE statfs
+- fix(core,cli): expand folders for file-level share selection
+- fix(core): observe the stability poll hook before the first stat
+- fix(vfs): dedupe completed async read-cache chunk writes
+- fix(control,fsclient): propagate file mtime over the Core data plane
+- fix(core): bind the probe socket in the resident Core (#65)
+- fix(vfs): open lazily configured mounts on named health probe
+- fix(core): canonical config paths, control capabilities surface, and not-found hints (#61)
+- fix(core): let lazily started Cores idle-exit again (#56)
+- fix(core): report readiness when serving in the foreground (#55)
+- fix(fs): route fs get through the resident Core (#54)
+- fix(readcache): drain write accounting before waking WaitReadCacheWrites (#37)
+
+### Others
+- docs(changelog): add v0.8.0 migration notes (#73)
+- chore(build): bump Docker Go images to 1.27.5 (#72)
+- ci: bump actions/setup-go from 7.0.0 to 7.1.0 in the github-actions group across 1 directory (#66)
+- perf(vfs): reduce read-path memory and gate playback window ordering (#70)
+- test(read): wait for the observed rate sample before asserting split layout
+- test(syncer): cover the resume helpers and summary rendering
+- docs(openspec): archive add-long-operation-handles
+- docs(openspec): archive add-upload-session
+- docs(openspec): archive add-operation-reconciliation
+- docs(openspec): archive make-vfs-mutations-recoverable
+- revert: drop the sqlite local-state ledger and Gate 0 spike
+- test(vfs): pin the read plan in the delete/prefetch lifecycle test
+- test(syncer): assert Core client keeps optional sync write capabilities
+- test(core,vfs,drivers): make load-sensitive flake tests deterministic
+- docs(openspec): close Gate 0 desktop items with probe and latency evidence
+- test(storage-spike): widen commit p99 budget to the Windows runner envelope
+- test(storage-spike): keep the killed-owner lock test alive until probed
+- test(storage-spike): verify owner lock and startup capability probe
+- docs(openspec): record Gate 0 desktop platform matrix results
+- test(storage-spike): run Gate 0 engine spike on the CI platform matrix
+- test(control): add opt-in durable mutation crash harness
+- test(vfs,core): restore package coverage floors
+- refactor(cli)!: remove dead fs flags and unify command surfaces
+- chore(core): add resident Core startup and cache reuse baseline (#40)
 
 ### Migration notes
 - Control protocol v2 replaces the create/write/flush write trio with a resumable upload session. A client refuses to talk to a Core that speaks another protocol version, so after upgrading stop the previous resident Core (`qrypt core stop`) and restart any FUSE mounts it hosted before using the new client.
 - `qrypt core endpoint`, `qrypt fs crypt-encode` and `qrypt fs crypt-decode` remain available as hidden compatibility aliases in this release and print a one-time deprecation notice; use `qrypt core status --json` and `qrypt crypt encode|decode` instead. They are removed in the next minor release.
 - Every `fs` command now runs through the resident Core's namespace instead of opening the mounts inside the CLI process; the first command lazily starts a Core for that configuration.
+
+---
 
 ## v0.7.1 (2026-11-19)
 
