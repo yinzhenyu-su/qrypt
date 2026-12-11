@@ -204,9 +204,13 @@ gh release view vX.Y.Z --json body --jq .body
 # the changelog committed on main
 git show vX.Y.Z:CHANGELOG.md | sed -n '/^## vX.Y.Z /,/^## v/p'
 
-# main CI for the changelog commit: a skipped matrix is normal (dedupe),
-# see "Failure handling and known issues"
+# main CI for the changelog commit: a skipped matrix is normal (dedupe), and a
+# changelog PR can produce no main run at all ([skip ci]), see "Failure handling
+# and known issues"
 gh run list --branch main -w ci.yaml -L 3
+
+# when no main run exists for the merge commit, prove it is the tested content:
+git rev-parse <merge-commit>^{tree} <pr-head-commit>^{tree}   # must match
 ```
 
 Expected assets:
@@ -267,6 +271,16 @@ Expected assets:
   `detect` job. It is not cancelled by later runs: `cancel-in-progress` only
   applies to pull requests, and `release.yaml` has its own concurrency group.
   Confirm the real state with `gh run list --branch main -w ci.yaml -L 3`.
+- **No `main` CI run at all for the changelog merge**: the `Update changelog`
+  job commits with a trailing `[skip ci]`; a squash merge copies the inner
+  commit messages into the merged commit body, so the merge commit also carries
+  `[skip ci]` and GitHub creates no run (`head_sha` query returns
+  `total_count: 0`). That is safe only when the merged tree equals the PR head
+  tree that passed all six checks — compare
+  `git rev-parse <merge>^{tree}` with `<pr-head>^{tree}` and record the match
+  (v0.8.0: `18f114f` and PR #74 head `f4c3a11` both had tree
+  `f81e3f103a9aad6d7effc245a47e1d8aa916d09b`). Do not wait on main CI in that
+  case; the PR checks are the gate.
 
 ## Safety
 
