@@ -26,6 +26,7 @@ type readRequest struct {
 	hint        AccessHint
 	intent      ReadIntent
 	cacheAccess readcache.Access
+	hotCacheOff bool
 	priority    priorityValue
 	timing      *fetchTiming
 	session     uint64
@@ -176,6 +177,16 @@ func WithCacheAccess(ctx context.Context, access readcache.Access) context.Conte
 func cacheAccess(ctx context.Context) readcache.Access {
 	return readRequestFrom(ctx).cacheAccess
 }
+
+// withHotCacheOff marks a read whose fetched chunks should not be retained in
+// the in-memory hot chunk cache. Long one-shot streams use it when the durable
+// cache already covers lookahead: retaining a second copy would only raise the
+// resident memory of the Core without serving the stream again.
+func withHotCacheOff(ctx context.Context) context.Context {
+	return updateReadRequest(ctx, func(req *readRequest) { req.hotCacheOff = true })
+}
+
+func hotCacheOff(ctx context.Context) bool { return readRequestFrom(ctx).hotCacheOff }
 
 type priorityValue struct {
 	value Priority

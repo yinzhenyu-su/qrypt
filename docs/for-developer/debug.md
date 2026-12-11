@@ -828,6 +828,22 @@ where did it spend its time":
   file and hands the stream back. The read event for that passthrough instead
   reports the bytes the consumer drained, so the two differ by design.
 
+### Measure Mount Read Memory
+
+`scripts/dev/mount-mem.py` starts a disposable localfs mount, samples its
+process-group RSS while reading one file sequentially and at random offsets,
+and prints throughput plus the mount's read-memory counters:
+
+```sh
+scripts/dev/mount-mem.py --mode both --size 512m --cache 512M --stats
+```
+
+The workload and sampling interval are fixed so numbers are comparable across
+builds. Use it as the baseline when changing the read cache, the hot-chunk
+budget (`read.HotChunkLimit`), or the Core data plane. `--cache 0` measures the
+in-memory hot-chunk path alone, and `--json` emits one object per run. The
+script never touches a configured mount or the user's credentials.
+
 ## Inspect Cross-Mount Transfers
 
 For copy or transfer issues, provide both endpoints and both mount names:
@@ -935,6 +951,24 @@ go run ./cmd/qrypt fs journal --config ./qrypt.toml --mount quark-test
 retry count, last error, and next retry time. `fs journal` checks
 `pending.jsonl`, missing staging files, size mismatches, and orphan staging
 files.
+
+## Inspect A Failed CI Run
+
+`gh run view --log-failed` truncates crash output, so the goroutine dump is
+missing exactly when a run died in the runtime. Fetch the full job stream
+instead:
+
+```sh
+scripts/ci/fetch-run-log.sh <run-id>             # failed jobs, matching lines
+scripts/ci/fetch-run-log.sh <run-id> --job <id>  # one job by id
+scripts/ci/fetch-run-log.sh <run-id> --raw       # whole sanitized log
+```
+
+Logs are written to `$TMPDIR/qrypt-ci-logs/<run-id>/`, one file per job, with
+the runner's RFC3339 prefixes and ANSI colors stripped. The default summary
+keeps `--- FAIL`, `FAIL`, `fatal error:`, `panic:`, `##[error]` and similar
+lines, which is enough to name the failing package and the crash; `--grep`
+adds a pattern and `--max-lines` caps the matches (default 200).
 
 ## Endpoint Reference
 

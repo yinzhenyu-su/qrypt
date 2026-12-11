@@ -491,18 +491,17 @@ func (a *adapter) fillStat(stat *fuse.Stat_t, entry drive.Entry, fallbackPath ..
 	}
 	a.credsOnce.Do(func() {
 		// fuse.Getcontext is only valid inside a live FUSE operation. When
-		// the adapter runs without a host mount (unit tests; or the cgofuse
-		// host never initialized — the Windows no-cgo proc is nil and panics
-		// on call), fall back to zero caller credentials for single-user
-		// mounts.
+		// the adapter runs without a host mount (unit tests), fall back to
+		// zero caller credentials for single-user mounts. The Windows no-cgo
+		// host never reaches the call at all: its stub faults on a nil
+		// function pointer, and that recover path corrupts the Go heap
+		// (golang/go#82977, fatal on Go 1.27.5).
 		defer func() {
 			if recover() != nil {
 				a.cachedUID, a.cachedGID = 0, 0
 			}
 		}()
-		uid, gid, _ := fuse.Getcontext()
-		a.cachedUID = uid
-		a.cachedGID = gid
+		a.cachedUID, a.cachedGID = fuseCallerContext()
 	})
 	fillStatWithCreds(stat, entry, a.cachedUID, a.cachedGID, true, fallbackPath...)
 }

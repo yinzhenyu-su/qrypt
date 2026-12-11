@@ -33,6 +33,13 @@ func (c *Store) enabled() bool {
 	return c.maxSize > 0
 }
 
+// Disabled reports whether the configured cache size turns the store off. A
+// disabled store is still a valid Cache that reports misses and ignores
+// writes; readers use this to skip durable-cache bookkeeping entirely.
+func (c *Store) Disabled() bool {
+	return !c.enabled()
+}
+
 func (c *Store) GetChunk(fid string, index int64, access Access) ([]byte, bool, error) {
 	if !c.enabled() {
 		return nil, false, nil

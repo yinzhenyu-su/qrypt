@@ -24,6 +24,31 @@ stream; lookahead size is fixed by the resolved W×D horizon. FUSE sequential
 eligibility never rewrites the original intent or cache admission. Stream
 refill re-evaluates the access stage.
 
+Core streaming reads are download-shaped (`fs get`/`fs cat`, HTTP bodies, sync
+destinations) and tag the context with `Bulk` intent in
+`coreFSService.streamRead`, so a download uses the driver's bulk parts (parallel
+ranges) instead of one interactive window. Bulk reads skip durable cache writes
+(`ReadPlan.cacheWrites`); this is deliberate: without admission control a
+multi-gigabyte download would evict the playback cache.
+
+Reproduce the download baseline with `scripts/dev/read-bench.py --path
+/<mount>/<file> --bytes 256MiB`; it builds a client that matches a `go run`
+Core, consumes only a bounded prefix, and reports MiB/s. The throughput delta is
+CDN- and time-dependent (paired reruns have shown both a 2x gain and no gain on
+the same mount), while the cache-write skip is deterministic.
+
+Compare `BulkPolicy` variants against the HTTP stream path with
+`scripts/dev/read-bench.py policy-ab`. It patches only the `DefaultReadPolicy`
+Bulk line per variant (refuses a dirty file, restores it on exit), gives every
+variant a fresh home and a zero-byte read cache, and reports per-offset
+time-to-first-byte, total time, and the Core's sampled peak RSS for sequential
+and concurrent range reads. Measured on quark-download (2026-12-11, 32 MiB
+reads, cache disabled): 8 MiB, 4 MiB and 2 MiB bulk windows all peaked at
+54-58 MB for one stream and 97-102 MB for four, with the same throughput, so
+the window size is not the memory lever. Peak RSS follows allocation churn (a
+32 MiB read allocates about 228 MB across pump, prefetch assembly, chunk and
+refill buffers) rather than the live heap, which stays under 11 MB.
+
 Sequential playback reads are small FUSE reads, so a caller window pins one
 single connection and only reaches the provider's per-stream rate. Quark
 therefore recommends a fixed 2 MiB sequential window (initial and seek keep the
@@ -71,11 +96,41 @@ bulk split policy into an explicit worker count and part size
 part and the source never interprets policy. `ReadStream` has no separate read
 engine: each refill calls the ordinary `Read` for one plan window, marked silent
 so the stream still reports a single read record, and keeps one lifetime scope
-so the lookahead scheduled by a refill survives until the handle is closed. Idle/truncation retries resume
+so the lookahead scheduled by a refill survives until the handle is closed.
+`ReadStreamAt` serves open-ended ranges from a non-zero offset the same way.
+The Core data plane serves unbounded and large bounded reads through these
+streams (small ranges keep the one-shot `Read`), so a download never holds the
+whole object in memory. When a durable read cache is configured, stream refills
+skip the in-memory hot chunk cache: the durable cache already stores the
+lookahead window, and a second copy in the Core would not be read again by the
+same stream. Without a durable cache the hot cache remains the only reuse path
+and is kept. The hot cache itself is bounded by `read.HotChunkLimit` (32 chunks,
+about 16 MiB with the default 512 KiB chunk size): enough for the current prefetch
+window and a few concurrent readers, while anything beyond falls back to the
+durable cache, so a mount's read memory does not grow with the number of chunks read. Idle/truncation retries resume
 at the first unpublished block, under the original total deadline and retry
 limits, without replaying delivered bytes. Unknown-size objects retain buffered
 whole-window validation. Closing a running job cancels it; admission is released
 after its fetch has stopped.
+
+When a mount has no durable read cache, a hinted seek fetches exactly the
+requested bytes instead of a chunk-aligned window. Nothing in a disabled cache
+can serve that window again, and FUSE commonly starts a seek with a 16 KiB
+probe, so aligning it to a 512 KiB chunk multiplied the bytes a probe pulled
+from the backend by 32. The fast path covers a discontinuous read of at most
+eight chunks. A probe that starts unaligned also keeps one extra page: a
+kernel often splits one seek into two adjacent page-sized requests, and that
+extra page serves the follow-up from memory instead of pulling its own chunk
+window or paying a second round trip. Aligned streams and reads from offset
+zero keep the window and prefetch pipeline. If the adjacent reads continue past
+the buffer, the chain stops and the next read returns to a merged two-chunk
+window, so a player's seek-plus-burst pays one seed request and one window
+request instead of one request per page. Once a session has produced such a
+burst, its later seeks start from the window path directly for the next 30
+seconds: a playing session pays one request per seek, while a fresh probe
+handle still fetches only its exact range. The first seek after an idle period
+keeps the seed, which is the price of not knowing whether the read will become
+a burst.
 
 Range attempts have a single owner: the drive layer replays idle stalls,
 truncated bodies and retryable status codes, resuming at the first unpublished
@@ -121,7 +176,8 @@ The runtime snapshot also carries lookahead accounting
 (`deduped_lookahead_chunks` and `overlapping_window_chunks`) so a scheduling
 regression shows up in a counter instead of only in the wire bytes: the
 scheduler skips ranges an in-flight window already covers, and a window that
-still overlaps another one increments the second counter.
+still overlaps another one increments the second counter — on a healthy run
+neither duplicate is admitted, so any growth there is a regression.
 
 With debug logging enabled, `[READ]` lines retain initial/seek completion,
 window fetches, prefetches and foreground wait transitions even after the
@@ -129,7 +185,11 @@ diagnostic history wraps. Match the operation ID, window range and session to
 follow `read_access` → `wait_window_begin` → `wait_window_done`; a joined
 window that finishes without the target block is a miss and the read continues
 with its own `fetch_window`. Coalescing during window registration uses the
-corresponding `wait_window_load_*` phases.
+corresponding `wait_window_load_*` phases. Registration joins any same-session
+foreground window that wholly covers the requested range, so a per-chunk read
+inside a merged seek window never issues a duplicate Range; another session's
+speculative window is still gated by the size and head-block rules in
+`wait_window`.
 
 `source_range_begin` / `source_range_end` identify each observed driver call by
 `source_id` and `range_id`. `source_in_flight` counts active calls across the source,

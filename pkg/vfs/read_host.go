@@ -18,6 +18,9 @@ import (
 // StreamReader is the streaming read surface implemented by the VFS.
 type StreamReader = read.StreamReader
 
+// StreamReaderAt is the offset-aware streaming read surface.
+type StreamReaderAt = read.StreamReaderAt
+
 // ContextReader is the optional per-read cancellation surface for streams.
 type ContextReader = read.ContextReader
 
@@ -190,6 +193,11 @@ func (v *VFS) ReadStream(ctx context.Context, path string) (io.ReadCloser, error
 	return v.reader.ReadStream(ctx, path)
 }
 
+// ReadStreamAt opens path for a bounded-memory stream starting at offset.
+func (v *VFS) ReadStreamAt(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	return v.reader.ReadStreamAt(ctx, path, offset)
+}
+
 // CancelReadPrefetch stops speculative prefetch for path without dropping
 // completed cache fills. Mobile uses it when a handle closes or the user
 // cancels a read.
@@ -243,6 +251,7 @@ const (
 )
 
 var WithReadIntent = read.WithReadIntent
+var ReadIntentFromContext = read.ReadIntentFromContext
 
 type ReadPriority = read.Priority
 

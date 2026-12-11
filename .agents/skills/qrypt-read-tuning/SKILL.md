@@ -155,6 +155,11 @@ repo's first-class read-path harnesses:
   cold-read comparisons reproducible.
 - Structured reads: `debug events/ops/read-memory --json` (schema-versioned
   envelope) for window/admission/duplicate analysis instead of parsing logs.
+- Mount read memory: `scripts/dev/mount-mem.py --mode both --size 512m
+  --cache 512M --stats` starts a disposable localfs mount, samples process-group
+  RSS during sustained and random reads, and prints throughput plus hot-chunk and
+  cache counters. Use it as the before/after baseline when changing cache sizes,
+  the hot-chunk budget (`read.HotChunkLimit`), or Core read buffering.
 - Interleaved A/B: `qrypt probe ab read --mount cloud --mount-point DIR --path
   /movie.mp4 --size 16m --rounds 3 --a control --b "window=4m,prefetch-window=4m"
   --json` alternates A/B and B/A on the same offsets, prints each side's

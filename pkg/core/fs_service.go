@@ -171,7 +171,58 @@ func (s coreFSService) ReadStream(ctx context.Context, path string, offset, size
 		}
 		return reader.ReadRaw(ctx, path, offset, size)
 	}
+	// Read materializes the whole requested range in one buffer, which is fine
+	// for small metadata-ish reads but makes a download hold the entire object
+	// in the Core process (a 1 GiB cat peaked at ~2 GiB RSS before this check).
+	// Serve unbounded and large ranges from the bounded-memory sequential
+	// stream instead.
+	if vfs.HasCapability(s.fs(), vfs.CapabilityStreamRead) && (size <= 0 || size >= streamReadThreshold) {
+		if rc, ok := s.streamRead(ctx, path, offset); ok {
+			if size > 0 {
+				return &limitedReadCloser{Reader: io.LimitReader(rc, size), Closer: rc}, nil
+			}
+			return rc, nil
+		}
+	}
 	return s.fs().Read(ctx, path, offset, size)
+}
+
+// streamReadThreshold is the range size above which a bounded read is served
+// by the streaming reader instead of buffering the range in memory. Small
+// ranges stay on the cheaper one-shot path.
+const streamReadThreshold = int64(8 << 20)
+
+// streamRead opens a bounded-memory sequential stream from offset when the
+// filesystem exposes the offset-aware surface.
+func (s coreFSService) streamRead(ctx context.Context, path string, offset int64) (io.ReadCloser, bool) {
+	// Streaming reads are download-shaped (fs get/cat, HTTP bodies, sync
+	// destinations): tag them bulk so the read layer uses the driver's bulk
+	// parts (parallel ranges) instead of one interactive window. Bulk reads
+	// skip durable cache writes on purpose; a multi-gigabyte download must not
+	// evict the playback cache.
+	ctx = vfs.WithReadIntent(ctx, vfs.ReadIntentBulk)
+	if offset == 0 {
+		if streamer, ok := s.fs().(vfs.StreamReader); ok {
+			rc, err := streamer.ReadStream(ctx, path)
+			if err == nil {
+				return rc, true
+			}
+		}
+	}
+	if streamer, ok := s.fs().(vfs.StreamReaderAt); ok {
+		rc, err := streamer.ReadStreamAt(ctx, path, offset)
+		if err == nil {
+			return rc, true
+		}
+	}
+	return nil, false
+}
+
+// limitedReadCloser bounds a sequential stream to the requested range while
+// keeping Close attached to the underlying stream.
+type limitedReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 func (s coreFSService) Space(ctx context.Context) (control.FSSpace, error) {

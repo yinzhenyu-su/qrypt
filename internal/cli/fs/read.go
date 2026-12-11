@@ -258,6 +258,10 @@ func runCat(rt cliruntime.Runtime) func(*cobra.Command, []string) error {
 				return fmt.Errorf("fs cat --raw: raw read unsupported by filesystem")
 			}
 			rc, err = reader.ReadRaw(ctx, args[0], 0, 0)
+		} else if streamer, ok := fs.(vfs.StreamReader); ok && vfs.HasCapability(fs, vfs.CapabilityStreamRead) {
+			// Cat is a whole-file sequential copy: stream it window by window
+			// instead of materializing the object in the Core or CLI process.
+			rc, err = streamer.ReadStream(ctx, args[0])
 		} else {
 			rc, err = fs.Read(ctx, args[0], 0, 0)
 		}

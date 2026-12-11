@@ -20,6 +20,14 @@ type StreamReader interface {
 	ReadStream(ctx context.Context, path string) (io.ReadCloser, error)
 }
 
+// StreamReaderAt is the optional streaming surface for reads that start at a
+// non-zero offset and continue until EOF. It lets the data plane serve
+// open-ended Range requests with bounded memory instead of buffering the
+// remainder of the file.
+type StreamReaderAt interface {
+	ReadStreamAt(ctx context.Context, path string, offset int64) (io.ReadCloser, error)
+}
+
 // ContextReader is implemented by bounded sequential streams that can apply
 // a context to the next refill. It lets mobile cancel one blocked read while
 // keeping the stream handle usable.
@@ -56,6 +64,20 @@ func (d *debugReadCloser) ReadContext(ctx context.Context, p []byte) (int, error
 // from staging, matching Read. The returned closer is not safe for concurrent
 // use.
 func (r *Reader) ReadStream(ctx context.Context, path string) (io.ReadCloser, error) {
+	return r.readStreamFrom(ctx, path, 0)
+}
+
+// ReadStreamAt opens path for sequential streaming reads starting at offset.
+// It is the bounded-memory counterpart of Read(ctx, path, offset, 0) for
+// open-ended ranges such as HTTP Range requests.
+func (r *Reader) ReadStreamAt(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
+	if offset < 0 {
+		return nil, fmt.Errorf("vfs: read offset must be non-negative")
+	}
+	return r.readStreamFrom(ctx, path, offset)
+}
+
+func (r *Reader) readStreamFrom(ctx context.Context, path string, offset int64) (io.ReadCloser, error) {
 	var err error
 	defer func() { r.health.RecordResult(drive.HealthOpRead, err) }()
 	path = CleanVirtualPath(path)
@@ -66,22 +88,22 @@ func (r *Reader) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 		Kind:   "vfs_read_stream",
 		Phase:  "resolve",
 		Path:   path,
-		Offset: 0,
+		Offset: offset,
 	})
 	if pending, ok, err := r.pendingUpload(path); err == nil && ok {
 		r.observer.DebugUpdateActive(activeID, func(op *vfstypes.DebugActiveOp) {
 			op.Phase = "staging_open"
 			op.RemoteID = pending.FID
 		})
-		rc, err := util.OpenRead(pending.LocalPath, 0, 0)
+		rc, err := util.OpenRead(pending.LocalPath, offset, 0)
 		if err != nil {
 			r.observer.DebugFinishActive(activeID)
-			r.observer.DebugRecordRead(opID, path, pending.FID, 0, 0, 0, "staging", 0, 0, 0, started, nil, err)
+			r.observer.DebugRecordRead(opID, path, pending.FID, offset, 0, 0, "staging", 0, 0, 0, started, nil, err)
 			return nil, err
 		}
 		return &debugReadCloser{ReadCloser: rc, finish: func(bytes int64, readErr error) {
 			r.observer.DebugFinishActive(activeID)
-			r.observer.DebugRecordRead(opID, path, pending.FID, 0, 0, bytes, "staging", 0, 0, 0, started, nil, readErr)
+			r.observer.DebugRecordRead(opID, path, pending.FID, offset, 0, bytes, "staging", 0, 0, 0, started, nil, readErr)
 		}}, nil
 	}
 	entry, err := r.resolve(ctx, path)
@@ -105,6 +127,7 @@ func (r *Reader) ReadStream(ctx context.Context, path string) (io.ReadCloser, er
 		reader:       r,
 		path:         path,
 		entry:        entry,
+		pos:          offset,
 		opID:         opID,
 		activeID:     activeID,
 		started:      started,
@@ -187,19 +210,27 @@ func (r *chunkedStreamReader) refill(ctx context.Context) error {
 		want = r.entry.Size - r.pos
 	}
 	readCtx := withSilentReadEvents(context.WithValue(ctx, streamScopeKey{}, r.scope))
+	if r.reader.state.cache != nil {
+		// The durable cache stores this window for later passes, so a second
+		// in-memory copy in the hot chunk cache would not be read again by
+		// this stream. Keep the stream's memory bounded by the window itself.
+		readCtx = withHotCacheOff(readCtx)
+	}
 	rc, err := r.reader.Read(readCtx, r.path, r.pos, want)
 	if err != nil {
 		return err
 	}
-	data, readErr := io.ReadAll(rc)
-	closeErr := rc.Close()
-	if readErr != nil {
+	buf := make([]byte, want)
+	n, readErr := io.ReadFull(rc, buf)
+	if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+		_ = rc.Close()
 		return readErr
 	}
+	closeErr := rc.Close()
 	if closeErr != nil {
 		return closeErr
 	}
-	r.buf = data
+	r.buf = buf[:n]
 	return nil
 }
 

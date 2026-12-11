@@ -216,6 +216,121 @@ func TestDriverReadRetriesDownloadWithoutRefreshingURL(t *testing.T) {
 	}
 }
 
+func TestDownloadResponseHeaderTimeoutStaysBounded(t *testing.T) {
+	// A dead edge must not burn the whole retry budget on header waits. Keep
+	// the ceiling short: healthy edges answer in well under a second.
+	if downloadResponseHeaderTimeout > 6*time.Second {
+		t.Fatalf("downloadResponseHeaderTimeout = %s, want <= 6s", downloadResponseHeaderTimeout)
+	}
+}
+
+func TestDriverReadPenalizesSlowBodyEdge(t *testing.T) {
+	prevGrace, prevFloor := downloadSlowBodyGrace, downloadSlowBodyFloor
+	downloadSlowBodyGrace, downloadSlowBodyFloor = 200*time.Millisecond, 1<<20
+	defer func() { downloadSlowBodyGrace, downloadSlowBodyFloor = prevGrace, prevFloor }()
+
+	const payloadSize = 64 << 10
+	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file.bin" {
+			t.Fatalf("unexpected download path: %s", r.URL.Path)
+		}
+		if got := r.Header.Get("Range"); got != "bytes=0-65535" {
+			t.Fatalf("range = %q, want bytes=0-65535", got)
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
+		w.Header().Set("Content-Range", "bytes 0-65535/65536")
+		w.WriteHeader(http.StatusPartialContent)
+		flusher, _ := w.(http.Flusher)
+		block := make([]byte, 8<<10)
+		for i := 0; i < payloadSize/(8<<10); i++ {
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			time.Sleep(40 * time.Millisecond) // 320ms total: below 1MB/s
+		}
+	}))
+	defer download.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/file/download" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		writeJSON(t, w, map[string]any{
+			"status": 200,
+			"code":   0,
+			"data":   []map[string]any{{"download_url": download.URL + "/file.bin"}},
+		})
+	}))
+	defer api.Close()
+
+	driver := New("k=v", Options{BaseURL: api.URL, V2URL: api.URL})
+	rc, err := driver.Read(context.Background(), drive.Entry{ID: "fid-slow", Name: "file.bin", Size: payloadSize}, 0, payloadSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != payloadSize {
+		t.Fatalf("body = %d bytes, want %d", len(data), payloadSize)
+	}
+	for _, item := range driver.cl.edges.debugSnapshot(time.Now()) {
+		if item["ip"] == "127.0.0.1" && item["reason"] == "slow body" {
+			return
+		}
+	}
+	t.Fatalf("slow body edge was not penalised: %#v", driver.cl.edges.debugSnapshot(time.Now()))
+}
+
+func TestDriverReadFastBodyDoesNotPenalizeEdge(t *testing.T) {
+	prevGrace, prevFloor := downloadSlowBodyGrace, downloadSlowBodyFloor
+	downloadSlowBodyGrace, downloadSlowBodyFloor = 200*time.Millisecond, 1<<20
+	defer func() { downloadSlowBodyGrace, downloadSlowBodyFloor = prevGrace, prevFloor }()
+
+	const payloadSize = 64 << 10
+	payload := bytes.Repeat([]byte("x"), payloadSize)
+	download := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(payloadSize))
+		w.Header().Set("Content-Range", "bytes 0-65535/65536")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload)
+	}))
+	defer download.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(t, w, map[string]any{
+			"status": 200,
+			"code":   0,
+			"data":   []map[string]any{{"download_url": download.URL + "/file.bin"}},
+		})
+	}))
+	defer api.Close()
+
+	driver := New("k=v", Options{BaseURL: api.URL, V2URL: api.URL})
+	rc, err := driver.Read(context.Background(), drive.Entry{ID: "fid-fast", Name: "file.bin", Size: payloadSize}, 0, payloadSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(rc); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range driver.cl.edges.debugSnapshot(time.Now()) {
+		if item["reason"] == "slow body" {
+			t.Fatalf("fast body penalised an edge: %#v", item)
+		}
+	}
+}
+
 func TestDriverReadClampsAtEOF(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/file/download" {

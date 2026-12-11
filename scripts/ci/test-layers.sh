@@ -8,7 +8,7 @@
 #   ./scripts/ci/test-layers.sh race-changed # only the -race packages the diff can reach
 #   ./scripts/ci/test-layers.sh race-shard 1/4        # one balanced shard of the race set
 #   ./scripts/ci/test-layers.sh race-shard-all [4]    # every shard, in parallel, locally
-#   ./scripts/ci/test-layers.sh vfs-stability # VFS tree flake guard (x3, read included)
+#   ./scripts/ci/test-layers.sh vfs-stability # VFS tree flake guard (x3, read included) + deterministic playback ordering gate
 #   ./scripts/ci/test-layers.sh smoke        # localfs mount smoke test
 #   ./scripts/ci/test-layers.sh all          # everything except real-netdisk tests
 #   ./scripts/ci/test-layers.sh integration  # real provider/HTTP contract tests
@@ -30,8 +30,8 @@
 # The depth layers sit above the fast budget by design. `race` now covers the
 # whole pkg/vfs subtree and takes ~39s with the default race_parallel on the
 # same box (pkg/vfs/read alone costs 26.5s of the 218s summed package time);
-# `vfs-stability` is three concurrent runs of the pkg/vfs subtree and takes
-# ~22s.
+# `vfs-stability` is three concurrent runs of the pkg/vfs subtree plus the
+# -cpu=1 playback ordering gate and takes ~22s.
 # Their WARNING lines are informational, not a regression signal.
 #
 # PR CI runs `race-changed` instead of `race`: it reuses `changed`'s
@@ -957,6 +957,14 @@ case "${1:-fast}" in
     # than running -count=3 per package.
     measure "vfs-stability: 3x go test -count=1 ./pkg/vfs/..." \
       run_repeated 3 go test -count=1 ./pkg/vfs/...
+    # The playback window coalescing guard is GOMAXPROCS sensitive: with more
+    # than one P the duplicate-Range interleaving rarely survives scheduling,
+    # which is how the 155223b flake passed three repetitions and only showed
+    # up once in ~120 default-parallel runs. -cpu=1 pins the interleaving that
+    # admits a second window over ground a merged seek window already fetches,
+    # so the same assertions fail deterministically in well under a second.
+    measure "vfs-stability: ordering gate (cpu=1)" \
+      go test -cpu=1 -count=50 -run '^TestDirectRangePlayback' ./pkg/vfs/read
     ;;
   clean-temp)
     # Reclaim temp left by killed/timed-out runs without starting a layer.

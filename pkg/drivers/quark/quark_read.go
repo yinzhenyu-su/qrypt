@@ -25,6 +25,16 @@ const downloadWarmupMinSize = 512 * 1024
 
 const downloadChromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 
+// A body that has been streaming for a while but delivers far below the CDN's
+// normal rate is a slow edge, not a request failure: the transfer eventually
+// completes, so retrying would only repeat the crawl on the same node. The
+// thresholds are comfortably below the healthy distribution (body median
+// ~3.6 MB/s, p10 ~1.7 MB/s) so normal variance never disqualifies an edge.
+var (
+	downloadSlowBodyGrace = 2 * time.Second
+	downloadSlowBodyFloor = 1 << 20 // bytes per second
+)
+
 func (d *Driver) Read(ctx context.Context, entry drive.Entry, offset, size int64) (io.ReadCloser, error) {
 	// Quark's CDN answers an out-of-range request with the whole object instead
 	// of an empty 206, so clamp the request to the entry and answer EOF here.
@@ -76,6 +86,9 @@ func (d *Driver) Read(ctx context.Context, entry drive.Entry, offset, size int64
 			onError: func(err error, read int64, providerTime time.Duration) {
 				d.noteDownloadBodyError(ctx, edge, err)
 			},
+			onSlowBody: func(read int64, providerTime time.Duration) {
+				d.noteDownloadSlowBody(edge, read, providerTime)
+			},
 		}
 		// The limiter wraps the traced provider body: the user's download cap
 		// paces the consumer, not the provider, so it can never look like a
@@ -106,6 +119,29 @@ func (d *Driver) noteDownloadBodyError(ctx context.Context, edge string, err err
 		d.cl.edges.penalizeAddr(edge, "body read failed")
 	}
 	d.cl.markDownloadFailed("download body failed: " + err.Error())
+}
+
+// noteDownloadSlowBody swaps the download connection after a body that
+// delivered the whole range but crawled. A slow body is not a retryable
+// failure: the range is complete, so re-reading it would only repeat the same
+// transfer. The next request should still avoid the edge, which is why this
+// only penalizes and rotates.
+//
+// traceReadCloser measures provider-side Read time, and the download limiter
+// paces the consumer after the provider read returns, so a user-imposed rate
+// limit never looks slow here. Cancelled or truncated bodies never reach this
+// path: they report through noteDownloadBodyError instead.
+func (d *Driver) noteDownloadSlowBody(edge string, read int64, busy time.Duration) {
+	if edge == "" || read <= 0 || busy < downloadSlowBodyGrace {
+		return
+	}
+	speed := float64(read) / busy.Seconds()
+	if speed >= float64(downloadSlowBodyFloor) {
+		return
+	}
+	d.cl.edges.penalizeAddr(edge, "slow body")
+	d.cl.markDownloadFailed(fmt.Sprintf("download body slow: %d bytes in %s (%.0f B/s)", read, busy, speed))
+	logging.L.DebugfEvery("quark.read_body.slow", time.Second, "[QUARK] ReadBody slow edge=%s read=%d busy=%s speed=%.0fB/s", edge, read, busy, speed)
 }
 
 // isEdgeTimeout reports whether err is a request/response timeout that points
