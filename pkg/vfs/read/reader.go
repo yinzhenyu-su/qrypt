@@ -152,6 +152,11 @@ func (r *Reader) resolve(ctx context.Context, path string) (drive.Entry, error) 
 // profile into the concrete plan carried by this read's context.
 func (r *Reader) resolvePlan(ctx context.Context, defaultWindowChunks int, stage ReadStage) ReadPlan {
 	plan := PlanResolver{Profile: r.profile, AdaptiveDepth: r.state.adaptivePrefetchLimit(stage == StageSequential)}.ResolveStage(stage, ReadIntentFromContext(ctx), defaultWindowChunks)
+	if override, ok := planOverrideFromContext(ctx); ok {
+		planOverrideTo(&plan, override)
+	}
+	// The measurement override is the last word: probe benchmarks must be able
+	// to pin a shape even when a caller bounds its own window.
 	r.applyPlanOverride(&plan)
 	return plan
 }
@@ -206,6 +211,11 @@ func (r *Reader) applyPlanOverride(plan *ReadPlan) bool {
 	if !ok {
 		return false
 	}
+	return planOverrideTo(plan, override)
+}
+
+// planOverrideTo applies override to plan and reports whether anything changed.
+func planOverrideTo(plan *ReadPlan, override PlanOverride) bool {
 	changed := false
 	if override.MaxStreams > 0 && plan.Intent != ReadIntentInteractive {
 		plan.MaxStreams = override.MaxStreams

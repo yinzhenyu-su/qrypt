@@ -85,6 +85,21 @@ type PlanOverride struct {
 	FetchTotalTimeout time.Duration
 }
 
+// planOverrideContextKey carries a per-read PlanOverride.
+type planOverrideContextKey struct{}
+
+// withPlanOverride attaches override to ctx for the reads that carry it.
+// Unlike SetPlanOverride it never touches other concurrent reads, so a stream
+// can bound its own first window without changing the shared profile.
+func withPlanOverride(ctx context.Context, override PlanOverride) context.Context {
+	return context.WithValue(ctx, planOverrideContextKey{}, override)
+}
+
+func planOverrideFromContext(ctx context.Context) (PlanOverride, bool) {
+	override, ok := ctx.Value(planOverrideContextKey{}).(PlanOverride)
+	return override, ok
+}
+
 type PlanResolver struct {
 	Profile drive.ReadPolicy
 	// AdaptiveDepth caps the lookahead depth by the shared prefetch capacity.
