@@ -151,6 +151,10 @@ type chunkedStreamReader struct {
 
 	buf    []byte
 	bufPos int
+	// primed reports whether the first window was already requested. Only the
+	// first one is capped to a single chunk so time-to-first-byte does not grow
+	// with the configured window; later refills use the full plan.
+	primed bool
 
 	bytesRead int64
 	closed    bool
@@ -210,6 +214,18 @@ func (r *chunkedStreamReader) refill(ctx context.Context) error {
 		want = r.entry.Size - r.pos
 	}
 	readCtx := withSilentReadEvents(context.WithValue(ctx, streamScopeKey{}, r.scope))
+	if !r.primed {
+		// A player needs the first chunk, not the whole window: waiting for a
+		// full policy window before returning the first byte makes the first
+		// frame wait window/bandwidth (tens of seconds on a slow backend).
+		// Fetch one chunk now; the next refill starts the full window while the
+		// caller decodes what it already has.
+		if want > ChunkSize {
+			want = ChunkSize
+		}
+		readCtx = withPlanOverride(readCtx, PlanOverride{WindowChunks: 1})
+		r.primed = true
+	}
 	if r.reader.state.cache != nil {
 		// The durable cache stores this window for later passes, so a second
 		// in-memory copy in the hot chunk cache would not be read again by
