@@ -194,6 +194,7 @@ $s = irm https://github.com/yinzhenyu-su/qrypt/releases/download/v0.5.5/install.
 | macOS (Apple Silicon) | `qrypt_`_版本_`_darwin_arm64.tar.gz` |
 | Linux (amd64)         | `qrypt_`_版本_`_linux_amd64.tar.gz`  |
 | Linux (arm64)         | `qrypt_`_版本_`_linux_arm64.tar.gz`  |
+| Linux (armv7/arm32)   | `qrypt_`_版本_`_linux_arm.tar.gz`    |
 | Windows (amd64)       | `qrypt_`_版本_`_windows_amd64.zip`   |
 | Windows (arm64)       | `qrypt_`_版本_`_windows_arm64.zip`   |
 

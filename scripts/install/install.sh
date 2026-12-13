@@ -122,6 +122,8 @@ detect_platform() {
     case "$uname_m" in
         x86_64 | amd64) ARCH=amd64 ;;
         arm64 | aarch64) ARCH=arm64 ;;
+        # 32-bit arm (armv7 / armv8l 32-bit userspace) uses the linux/arm build.
+        armv7l | armv7 | armv8l) ARCH=arm ;;
         *) error "unsupported architecture: $uname_m (install manually from the releases page)" ;;
     esac
 }
