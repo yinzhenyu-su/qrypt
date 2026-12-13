@@ -180,8 +180,30 @@ func (e *edgeHealth) dial(base dialFunc) dialFunc {
 		if tried > 0 && lastErr != nil {
 			return nil, lastErr
 		}
-		// Every candidate is penalized: fall back to normal resolution rather
-		// than losing connectivity entirely.
+		// Every candidate is penalized. DNS may have rotated since the penalty
+		// was recorded, so resolve again and try the fresh set with the same
+		// bounded dial budget. Handing the hostname to the base dialer would
+		// reuse the penalized address without any per-edge timeout, which is
+		// how one dead edge turns into a minute-long stall.
+		fresh, resolveErr := e.resolve(ctx, host)
+		if resolveErr != nil || len(fresh) == 0 {
+			fresh = addrs
+		}
+		for _, addr := range fresh {
+			if !addr.IsValid() || (hasV4 && !addr.Is4()) {
+				continue
+			}
+			dialCtx, cancel := context.WithTimeout(ctx, downloadEdgeDialTimeout)
+			conn, dialErr := base(dialCtx, network, net.JoinHostPort(addr.String(), port))
+			cancel()
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
 		return base(ctx, network, address)
 	}
 }

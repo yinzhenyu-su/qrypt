@@ -74,6 +74,15 @@ func (d *Driver) Read(ctx context.Context, entry drive.Entry, offset, size int64
 			return nil, fmt.Errorf("quark: read: download url forbidden")
 		}
 		if err != nil {
+			if urlAttempt == 0 && retryableHTTPError(err) {
+				// A dial/refused/timeout failure points at the selected CDN
+				// edge. Re-signing is the only way to reach a different host,
+				// so replay once with a fresh URL instead of returning a dead
+				// read to the mount: a stalled player would otherwise freeze
+				// for as long as the retry budget of the bad edge lasts.
+				logging.L.DebugfEvery("quark.read_http.edge_unreachable", time.Second, "[QUARK] ReadHTTP fid=%q offset=%d size=%d refresh_url=true err=%v", entry.ID, offset, size, err)
+				continue
+			}
 			logging.L.DebugfEvery("quark.read_http.error", time.Second, "[QUARK] ReadHTTP fid=%q offset=%d size=%d err=%v", entry.ID, offset, size, err)
 			return nil, err
 		}

@@ -87,7 +87,7 @@ func TestEdgeDialSkipsPenalizedEdge(t *testing.T) {
 	}
 }
 
-func TestEdgeDialFallsBackWhenAllPenalized(t *testing.T) {
+func TestEdgeDialRetriesResolvedCandidatesWhenAllPenalized(t *testing.T) {
 	health := newEdgeHealth(time.Minute)
 	health.resolve = func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{mustAddr(t, "1.1.1.1"), mustAddr(t, "2.2.2.2")}, nil
@@ -102,8 +102,8 @@ func TestEdgeDialFallsBackWhenAllPenalized(t *testing.T) {
 	if _, err := dial(context.Background(), "tcp", "dl.test:443"); err != nil {
 		t.Fatal(err)
 	}
-	if len(dialed) != 1 || dialed[0] != "dl.test:443" {
-		t.Fatalf("dials = %v, want a normal-resolution fallback", dialed)
+	if len(dialed) != 1 || dialed[0] != "1.1.1.1:443" {
+		t.Fatalf("dials = %v, want a bounded dial of the re-resolved edge", dialed)
 	}
 }
 
