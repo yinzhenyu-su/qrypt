@@ -15,6 +15,7 @@ func TestAssetNamesMatchPublisher(t *testing.T) {
 	}{
 		{Platform{GOOS: "linux", GOARCH: "amd64"}, "qrypt_0.5.3_linux_amd64.tar.gz", "qrypt-linux-amd64"},
 		{Platform{GOOS: "linux", GOARCH: "arm64"}, "qrypt_0.5.3_linux_arm64.tar.gz", "qrypt-linux-arm64"},
+		{Platform{GOOS: "linux", GOARCH: "arm"}, "qrypt_0.5.3_linux_arm.tar.gz", "qrypt-linux-arm"},
 		{Platform{GOOS: "darwin", GOARCH: "arm64"}, "qrypt_0.5.3_darwin_arm64.tar.gz", "qrypt-darwin-arm64"},
 		{Platform{GOOS: "windows", GOARCH: "amd64"}, "qrypt_0.5.3_windows_amd64.zip", "qrypt-windows-amd64.exe"},
 	}

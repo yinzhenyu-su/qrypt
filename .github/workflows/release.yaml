@@ -241,6 +241,14 @@ jobs:
             goarch: arm64
             archive_format: tar.gz
             kind: linux-docker
+          - target: linux-armv7
+            runner: ubuntu-latest
+            platform: linux/arm/v7
+            output: qrypt-linux-arm
+            goos: linux
+            goarch: arm
+            archive_format: tar.gz
+            kind: linux-docker
           - target: windows-amd64
             runner: ubuntu-latest
             output: qrypt-windows-amd64.exe
@@ -271,6 +279,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: matrix.kind == 'linux-docker'
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        if: matrix.platform == 'linux/arm/v7'
 
       - run: mkdir -p dist
 
